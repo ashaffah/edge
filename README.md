@@ -547,7 +547,10 @@ A camera publishes in one or both of two ways:
   string formatted like Modbus telemetry (`"8"`, `"true"`), so iot-middleware can
   store every value with a matching monitoring entry. Each entry needs a `camera`
   binding: `offset` plus either `format` (`i32` or `u32`, 4 bytes little endian,
-  with `"type": "integer"`) or `bit` (0 to 7, with `"type": "boolean"`).
+  with `"type": "integer"`) or `bit` (0 to 7). A `bit` with `"type": "boolean"`
+  publishes `true`/`false`; with `"type": "integer"` it publishes `1`/`0`. Use
+  `integer` for bits that iot-middleware should store, because it stores only
+  numeric monitoring values.
 - `camera.topic`: one JSON object with the whole header and `camera.fields`.
 
 At least one of them must be set. Every poll reads the whole assembly, and all

@@ -548,8 +548,11 @@ Kamera mem-publish dengan salah satu atau kedua cara berikut:
   polos dengan format yang sama seperti telemetry Modbus (`"8"`, `"true"`), jadi
   iot-middleware bisa menyimpan tiap nilai lewat entry monitoring yang sama. Tiap
   entry butuh binding `camera`: `offset` plus `format` (`i32` atau `u32`, 4 byte
-  little endian, dengan `"type": "integer"`) atau `bit` (0 sampai 7, dengan
-  `"type": "boolean"`).
+  little endian, dengan `"type": "integer"`) atau `bit` (0 sampai 7). `bit`
+  dengan `"type": "boolean"` mem-publish `true`/`false`; dengan
+  `"type": "integer"` mem-publish `1`/`0`. Pakai `integer` untuk bit yang mau
+  disimpan iot-middleware, karena middleware hanya menyimpan nilai monitoring
+  numerik.
 - `camera.topic`: satu objek JSON berisi seluruh header dan `camera.fields`.
 
 Minimal salah satu harus diisi. Tiap poll membaca seluruh assembly, dan semua
