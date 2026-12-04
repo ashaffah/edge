@@ -179,7 +179,7 @@ impl Settings {
 
 /// Derive machine_id from the DeviceMapping.
 ///
-/// Priority: (1) PLC, (2) Slave, (3) Weigher.
+/// Priority: (1) PLC, (2) Slave, (3) Weigher, (4) Camera.
 /// There must be at least one device entry for machine_id to be derivable.
 fn derive_machine_id(mapping: &DeviceMapping) -> Result<String> {
     // 1. First PLC
@@ -203,6 +203,14 @@ fn derive_machine_id(mapping: &DeviceMapping) -> Result<String> {
         .devices
         .iter()
         .find(|d| d.device_type == DeviceType::Weigher)
+    {
+        return Ok(format!("{}/{}", d.location, d.name));
+    }
+    // 4. First camera (camera-only instance, no Modbus)
+    if let Some(d) = mapping
+        .devices
+        .iter()
+        .find(|d| d.device_type == DeviceType::Camera)
     {
         return Ok(format!("{}/{}", d.location, d.name));
     }
@@ -314,6 +322,10 @@ pub(crate) fn device_conn_to_transport(
         DeviceConnection::SerialAscii { .. } => bail!(
             "device_conn_to_transport called for SerialAscii — \
              a weigher does not use a Modbus transport"
+        ),
+        DeviceConnection::EthernetIp { .. } => bail!(
+            "device_conn_to_transport called for EthernetIp: \
+             a camera does not use a Modbus transport"
         ),
     }
 }

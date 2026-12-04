@@ -128,6 +128,7 @@ async fn main() -> Result<()> {
                 ..
             } => format!("rtu://{path}@{baud} unit={unit_id}"),
             DeviceConnection::SerialAscii { path, baud, .. } => format!("serial://{path}@{baud}"),
+            DeviceConnection::EthernetIp { host, port } => format!("eip://{host}:{port}"),
         };
         info!(
             device_id = %d.device_id,

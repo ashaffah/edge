@@ -19,9 +19,7 @@ use tracing::{debug, info, warn};
 
 use crate::modbus_client::{ActorCache, ReadConn, ReaderFactory};
 use crate::settings::Settings;
-use crate::shared::{
-    ByteOrder, DataType, DeviceEntry, DeviceType, ModbusBinding, Param, state_topic,
-};
+use crate::shared::{ByteOrder, DataType, DeviceEntry, ModbusBinding, Param, state_topic};
 
 /// Modbus spec limits per request: FC3 125 registers, FC1 2000 coils.
 const MAX_REGISTERS_PER_READ: u16 = 125;
@@ -76,7 +74,7 @@ pub struct ReadbackDevice {
 pub async fn build(settings: &Settings, cache: &ActorCache) -> Result<Vec<ReadbackDevice>> {
     let mut devices = Vec::new();
     for device in &settings.mapping.devices {
-        if device.device_type == DeviceType::Weigher {
+        if !device.device_type.uses_modbus() {
             continue;
         }
         let items = items_for_device(&settings.base_topic, device);
