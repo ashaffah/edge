@@ -53,6 +53,7 @@
 
 pub mod control_gate;
 pub mod control_subscriber;
+pub mod eip;
 pub mod heartbeat;
 pub mod modbus_actor;
 pub mod modbus_client;
