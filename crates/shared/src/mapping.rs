@@ -1287,7 +1287,8 @@ pub struct CameraConfig {
 
 /// Where a camera `monitoring[]` value sits in the input assembly: a 4-byte
 /// little-endian value (`format`, for `"type": "integer"`) or one bit (`bit`,
-/// for `"type": "boolean"`) at byte `offset`. Exactly one of the two is set.
+/// for `"type": "boolean"`, or `"type": "integer"` to publish `1`/`0`) at byte
+/// `offset`. Exactly one of the two is set.
 ///
 /// ```json
 /// { "offset": 24, "format": "u32" }

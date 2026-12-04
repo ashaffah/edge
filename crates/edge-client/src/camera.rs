@@ -78,9 +78,12 @@ pub enum ValueSource {
         offset: usize,
         format: CameraFieldType,
     },
+    /// `as_integer`: publish `1`/`0` (`"type": "integer"`) instead of
+    /// `true`/`false`. iot-middleware stores only numeric monitoring values.
     Bit {
         offset: usize,
         bit: u8,
+        as_integer: bool,
     },
 }
 
@@ -156,18 +159,28 @@ pub fn payload(header: &Header, data: &[u8], fields: &[CameraField]) -> Result<V
 }
 
 /// Format a `monitoring[]` value the way Modbus telemetry does: an integer
-/// without decimals, a boolean as `true`/`false`.
+/// without decimals, a boolean as `true`/`false`, a bit read as an integer as
+/// `1`/`0`.
 pub fn format_value(data: &[u8], source: ValueSource) -> Result<String> {
     match source {
         ValueSource::Word { offset, format } => Ok(read_word(data, offset, format)?.to_string()),
-        ValueSource::Bit { offset, bit } => {
+        ValueSource::Bit {
+            offset,
+            bit,
+            as_integer,
+        } => {
             let byte = data.get(offset).with_context(|| {
                 format!(
                     "needs byte {offset} but the assembly is {} bytes",
                     data.len()
                 )
             })?;
-            Ok((byte & (1 << bit) != 0).to_string())
+            let set = byte & (1 << bit) != 0;
+            Ok(if as_integer {
+                u8::from(set).to_string()
+            } else {
+                set.to_string()
+            })
         }
     }
 }
@@ -310,11 +323,16 @@ fn value_source(p: &crate::shared::Param) -> Result<ValueSource> {
         }
         (None, Some(bit)) => {
             ensure!(bit < 8, "camera bit must be 0 to 7, got {bit}");
-            ensure!(
-                p.data_type == DataType::Boolean,
-                "a camera \"bit\" binding needs \"type\": \"boolean\""
-            );
-            Ok(ValueSource::Bit { offset, bit })
+            let as_integer = match p.data_type {
+                DataType::Boolean => false,
+                DataType::Integer => true,
+                _ => bail!("a camera \"bit\" binding needs \"type\": \"boolean\" or \"integer\""),
+            };
+            Ok(ValueSource::Bit {
+                offset,
+                bit,
+                as_integer,
+            })
         }
         _ => bail!("a camera binding needs exactly one of \"format\" or \"bit\""),
     }
@@ -749,7 +767,14 @@ mod tests {
             }
         );
         assert_eq!(cam.values[1].topic, "acme/site/area2/vision_1/judge/fail");
-        assert_eq!(cam.values[1].source, ValueSource::Bit { offset: 2, bit: 1 });
+        assert_eq!(
+            cam.values[1].source,
+            ValueSource::Bit {
+                offset: 2,
+                bit: 1,
+                as_integer: false
+            }
+        );
     }
 
     #[test]
@@ -766,8 +791,8 @@ mod tests {
             // bit out of range
             r#"{ "key": "x", "label": "X", "topic": "x", "type": "boolean",
                  "camera": { "offset": 2, "bit": 8 } }"#,
-            // bit with a non-boolean type
-            r#"{ "key": "x", "label": "X", "topic": "x", "type": "integer",
+            // bit with a type other than boolean or integer
+            r#"{ "key": "x", "label": "X", "topic": "x", "type": "float",
                  "camera": { "offset": 2, "bit": 1 } }"#,
             // format with a non-integer type
             r#"{ "key": "x", "label": "X", "topic": "x", "type": "float",
@@ -796,11 +821,32 @@ mod tests {
         let mut data = fixture();
         data[60..64].copy_from_slice(&(-3i32).to_le_bytes());
         let word = |offset, format| format_value(&data, ValueSource::Word { offset, format });
-        let bit = |offset, bit| format_value(&data, ValueSource::Bit { offset, bit });
+        let bit = |offset, bit| {
+            format_value(
+                &data,
+                ValueSource::Bit {
+                    offset,
+                    bit,
+                    as_integer: false,
+                },
+            )
+        };
+        let bit_int = |offset, bit| {
+            format_value(
+                &data,
+                ValueSource::Bit {
+                    offset,
+                    bit,
+                    as_integer: true,
+                },
+            )
+        };
         assert_eq!(word(24, CameraFieldType::U32).unwrap(), "8");
         assert_eq!(word(60, CameraFieldType::I32).unwrap(), "-3");
         assert_eq!(bit(2, 1).unwrap(), "true");
         assert_eq!(bit(2, 0).unwrap(), "false");
+        assert_eq!(bit_int(2, 1).unwrap(), "1");
+        assert_eq!(bit_int(2, 0).unwrap(), "0");
         assert!(word(494, CameraFieldType::U32).is_err());
         assert!(bit(496, 0).is_err());
     }
