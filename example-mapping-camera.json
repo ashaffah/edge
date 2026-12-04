@@ -1,0 +1,32 @@
+{
+  "_notes": [
+    "Scenario: one Keyence VS series camera read over EtherNet/IP, no Modbus.",
+    "machine_id is derived from the camera: {location}/{name} = area2/vision_1.",
+    "Each inspection (Total Count change) publishes one JSON object to acme/site/area2/vision_1/result.",
+    "fields: Byte Data Output values; offset = the byte address shown in VS Creator.",
+    "Check the camera first with: edge-client camera --mapping example-mapping-camera.json"
+  ],
+  "base_topic": "acme/site",
+  "devices": [
+    {
+      "device_type": "camera",
+      "device_id": "cam1",
+      "location": "area2",
+      "name": "vision_1",
+      "connection": {
+        "type": "ethernet_ip",
+        "host": "192.168.10.50",
+        "port": 44818
+      },
+      "camera": {
+        "instance": 100,
+        "poll_interval_ms": 100,
+        "topic": "result",
+        "fields": [
+          { "key": "tool0_output", "offset": 56, "type": "i32" },
+          { "key": "capture_judgment", "offset": 60, "type": "i32" }
+        ]
+      }
+    }
+  ]
+}

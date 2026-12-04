@@ -1,8 +1,9 @@
 # edge
 
 Edge agent Rust untuk gateway IoT industri. Agent ini melakukan polling Modbus
-(TCP / RTU) dari PLC dan membaca timbangan serial-ASCII, lalu mem-publish tiap
-parameter ke MQTT, satu topic per nilai. Semua konfigurasi mesin (ID, koneksi,
+(TCP / RTU) dari PLC, membaca timbangan serial-ASCII, dan polling kamera vision
+Keyence VS lewat EtherNet/IP, lalu mem-publish ke MQTT: satu topic per nilai, dan
+satu objek JSON per inspeksi kamera. Semua konfigurasi mesin (ID, koneksi,
 register, interval polling) berada di satu file JSON mapping, jadi mesin baru
 tidak perlu build ulang.
 
@@ -31,11 +32,13 @@ Agent tetap bisa jalan tanpa middleware.
   - [Byte order](#byte-order)
   - [Parser weigher & command](#parser-weigher--command)
   - [Catatan timbangan](#catatan-timbangan)
+  - [Kamera (EtherNet/IP)](#kamera-ethernetip)
   - [Aturan bridge](#aturan-bridge)
 - [Tata letak topic MQTT](#tata-letak-topic-mqtt)
 - [Control gate](#control-gate)
 - [Cek register mentah (`mbpoll`)](#cek-register-mentah-mbpoll)
 - [Diagnosa timbangan (`scale`)](#diagnosa-timbangan-scale)
+- [Diagnosa kamera (`camera`)](#diagnosa-kamera-camera)
 - [Cross-compilation](#cross-compilation)
 - [Lisensi](#lisensi)
 
@@ -47,6 +50,8 @@ Cargo workspace dengan tiga crate:
   baca weigher, publish MQTT, control gate, heartbeat dan laporan resource.
   [`src/scale.rs`](crates/edge-client/src/scale.rs) adalah subcommand
   `edge-client scale`, untuk menampilkan output serial timbangan mentah.
+  [`src/camera.rs`](crates/edge-client/src/camera.rs) melakukan polling kamera
+  lewat klien EtherNet/IP di [`src/eip.rs`](crates/edge-client/src/eip.rs).
 - [`crates/shared/`](crates/shared/) (`edge-shared`): domain type mapping dan
   Modbus (skema JSON mapping, semantik register), dipakai kedua binary.
 - [`crates/middleware/`](crates/middleware/) (`iot-middleware`): bridge ke
@@ -54,13 +59,13 @@ Cargo workspace dengan tiga crate:
   (bahasa Inggris).
 
 Satu instance `edge-client` menjalankan satu mesin. Mesin itu bisa punya PLC
-utama plus beberapa slave Modbus dan weigher di board yang sama. Agent tidak
+utama plus beberapa slave Modbus, weigher dan kamera di board yang sama. Agent tidak
 menyimpan apa pun secara lokal: semuanya di-publish ke MQTT dan dikonsumsi di
 tempat lain.
 
 Secara internal, agent men-spawn task konkuren via `tokio::select!`: driver event
-loop MQTT, publisher heartbeat/resource/telemetry/PLC-status/weigher, dan control
-subscriber. Akses Modbus RTU diserialisasi lewat satu task actor per-port sehingga
+loop MQTT, publisher heartbeat/resource/telemetry/PLC-status/weigher/kamera, dan
+control subscriber. Akses Modbus RTU diserialisasi lewat satu task actor per-port sehingga
 satu port serial fisik dibuka tepat sekali.
 
 ## Mulai cepat
@@ -158,6 +163,8 @@ untuk routing dan referensi bridge), `location`, `name`, dan `connection`.
 - `master`: PLC utama. Menentukan machine id dan transport Modbus utama.
 - `slave`: device Modbus tambahan (chiller RS-485, panel sensor, PLC kedua).
 - `weigher`: timbangan serial-ASCII, tanpa Modbus.
+- `camera`: kamera vision Keyence VS series lewat EtherNet/IP, tanpa Modbus.
+  Lihat [Kamera (EtherNet/IP)](#kamera-ethernetip).
 
 Jenis koneksi (`connection.type`):
 
@@ -172,6 +179,9 @@ Jenis koneksi (`connection.type`):
 // Serial ASCII (timbangan weigher)
 { "type": "serial_ascii", "path": "COM9",
   "baud": 9600, "parity": "none", "stop_bits": 1, "data_bits": 7 }
+
+// EtherNet/IP explicit messaging (kamera), port default 44818
+{ "type": "ethernet_ip", "host": "192.168.10.50" }
 ```
 
 Beberapa slave di bus RS-485 yang sama (`path` sama) berbagi satu task actor dan
@@ -497,6 +507,76 @@ jangan disalin ke timbangan lain tanpa dicek dulu.
 ]
 ```
 
+### Kamera (EtherNet/IP)
+
+Device `camera` membaca input assembly kamera dengan Get_Attribute_Single
+unconnected (class `0x04`, `instance` di bawah, attribute 3), request yang sama
+dengan `generic_message` pycomm3 dengan `connected=False,
+unconnected_send=False, route_path=False`. Agent tidak membuka koneksi I/O
+(Forward Open) dan tidak pernah menulis ke kamera. Dites dengan Keyence
+VS-L160CX; layout header diambil dari file EDS VS series. Set kamera ke little
+endian. Lihat [`example-mapping-camera.json`](example-mapping-camera.json).
+
+```jsonc
+{
+  "device_type": "camera",
+  "device_id": "cam1",
+  "location": "area2",
+  "name": "vision_1",
+  "connection": { "type": "ethernet_ip", "host": "192.168.10.50" },
+  "camera": {
+    "instance": 100,           // input assembly (kamera ke edge)
+    "poll_interval_ms": 100,   // opsional, default 100
+    "topic": "result",         // di-publish ke {base}/{location}/{name}/result
+    "fields": [                // opsional, nilai dari region result data
+      { "key": "tool0_output",     "offset": 56, "type": "i32" },
+      { "key": "capture_judgment", "offset": 60, "type": "i32" }
+    ]
+  }
+}
+```
+
+Tiap poll membaca seluruh assembly. Objek JSON hanya di-publish kalau Total Count
+berubah, jadi ada satu pesan per inspeksi. Pembacaan pertama setelah agent start
+selalu di-publish. Kalau Total Count naik lebih dari satu di antara dua poll,
+warning mencatat berapa hasil yang terlewat. Kalau turun (counter di-reset),
+hasilnya tetap di-publish dan reset-nya dicatat di log. Setelah koneksi TCP
+putus, agent connect ulang dan register session baru; Total Count terakhir tetap
+disimpan, jadi reconnect tidak mem-publish hasil yang sama dua kali.
+
+Payload selalu berisi header assembly:
+
+- Dari byte 0 sampai 3: `trigger_ready`, `trigger_ack`, `pass`, `fail`,
+  `result_ready`, `run`, `error0`, `error1`, `cmd_complete`, `cmd_error`,
+  `cmd_ready`, `program_load_complete` (boolean).
+- Dari byte 8 sampai 27: `tool_judge`, `error0_code`, `error1_code`, `program`,
+  `total_count` (u32).
+
+`fields` menambahkan nilai 4 byte little endian (`i32` atau `u32`) dengan nama
+`key`. `offset` dihitung dari awal assembly, sama dengan byte address yang
+ditampilkan VS Creator untuk Byte Data Output (region result data mulai di byte
+28). Key yang sama dengan key header ditolak saat start. Kalau assembly terlalu
+pendek untuk suatu field (Input Size kamera bisa diset 2 sampai 1436 byte,
+default 496), tidak ada yang di-publish dan warning dicatat di log.
+
+Payload yang dibangun dari fixture unit test (byte header dibaca dari VS-L160CX,
+byte 56 = 1). Key keluar dalam urutan abjad:
+
+```json
+{"capture_judgment":0,"cmd_complete":false,"cmd_error":false,"cmd_ready":true,
+ "error0":true,"error0_code":10233,"error1":true,"error1_code":10130,"fail":true,
+ "pass":false,"program":2,"program_load_complete":false,"result_ready":true,
+ "run":true,"tool0_output":1,"tool_judge":0,"total_count":8,"trigger_ack":false,
+ "trigger_ready":true}
+```
+
+**Biarkan "Result Handshake Enable" di kamera tetap mati.** Agent tidak pernah
+mengirim Result Ack, jadi kalau handshake menyala kamera akan menunggu ack yang
+tidak pernah datang.
+
+Pakai `edge-client camera` untuk mengecek kamera baru sebelum menjalankan agent,
+lihat [Diagnosa kamera](#diagnosa-kamera-camera).
+
 ### Aturan bridge
 
 **Belum diimplementasikan.** Aturan `bridge[]` sudah di-parse dan formatnya
@@ -527,6 +607,7 @@ Semua topic diawali `{base_topic}/{location}/{name}` (machine id):
 | `.../control/{key}` | subscribe | `"1"`/`"0"`/`"true"`/`"false"`, write aktuator  |
 | `.../set/{key}`     | subscribe | String numerik, write setpoint                  |
 | `.../cmd/{key}`     | subscribe | Payload apa pun, kirim `serial_cmd` weigher     |
+| `.../{camera.topic}` | publish  | Objek JSON, satu per inspeksi kamera, lihat [Kamera](#kamera-ethernetip) |
 | `.../state/{topic}` | publish   | Readback entry `set`/`control`, lihat [Readback](#readback) |
 
 Last-Will-Testament broker mem-publish `{"status":"disconnected"}` (retained) ke
@@ -619,6 +700,21 @@ edge-client scale --list                   # tampilkan port serial lalu keluar
 Tiap baris mencetak `HEX | ASCII-printable`. Teks terbaca berarti baud-nya benar;
 titik (`.`) di posisi yang harusnya digit biasanya menandakan encoding non-ASCII
 yang bisa diperbaiki dengan `byte_map` di mapping.
+
+## Diagnosa kamera (`camera`)
+
+Membaca input assembly kamera sekali, memakai entry kamera dari mapping, lalu
+mencetak session handle, hex dump dengan offset desimal, topic, dan payload JSON
+yang akan di-publish agent. Tidak ada yang di-publish.
+
+```bash
+edge-client camera                          # satu-satunya kamera di MQTT_MAPPING_PATH (atau ./mapping.json)
+edge-client camera --mapping mapping.json --device cam1
+edge-client camera --host 192.168.10.51     # ganti connection.host
+```
+
+Pakai hex dump untuk mencari offset Byte Data Output sebelum menambahkannya ke
+`fields`.
 
 ## Cross-compilation
 
