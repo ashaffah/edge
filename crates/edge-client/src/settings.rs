@@ -380,7 +380,7 @@ fn load_control_gate_settings() -> ControlGateSettings {
 /// `path` is either a single `DeviceMapping` file or a directory: `_base.json`
 /// holds `base_topic`, `bridge`, and `devices` as a list of device file names
 /// (one `DeviceEntry` per file) in the same directory.
-fn load_mapping(path: impl AsRef<Path>) -> Result<DeviceMapping> {
+pub(crate) fn load_mapping(path: impl AsRef<Path>) -> Result<DeviceMapping> {
     let path = path.as_ref();
     let mapping = if path.is_dir() {
         load_mapping_dir(path)?

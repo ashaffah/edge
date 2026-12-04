@@ -64,3 +64,8 @@ regex = "1"
 # CLI arg parsing. Used for the `scale` subcommand (serial scale diagnostic
 # tool). The default agent mode runs when no subcommand is given.
 clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+# Builds a rumqttc AsyncClient over a plain channel (AsyncClient::from_senders)
+# so tests can read published messages without a broker.
+flume = "0.11"

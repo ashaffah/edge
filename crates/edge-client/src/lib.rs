@@ -9,7 +9,7 @@
 //!
 //! The `edge-client` binary spawns concurrent tasks via `tokio::select!`:
 //! the MQTT eventloop driver + publishers (heartbeat / resource / telemetry /
-//! weigher) + the control subscriber. The modules below provide the
+//! weigher / camera) + the control subscriber. The modules below provide the
 //! implementation of each task plus its dependencies (config, MQTT client,
 //! Modbus I/O).
 //!
@@ -41,6 +41,9 @@
 //! - [`weigher`]: Reads ASCII lines from a scale's serial port, parses them
 //!   via regex, publishes each key to MQTT. Optional: combined JSON to
 //!   `raw_topic`.
+//! - [`camera`]: Polls a Keyence VS camera's input assembly over EtherNet/IP
+//!   (via [`eip`]) and publishes one JSON object per inspection, when the
+//!   camera's Total Count changes.
 //!
 //! # Channel wiring
 //!
@@ -51,6 +54,7 @@
 //! - connack (cap 1): from `mqtt::drive_eventloop` to `control_subscriber`,
 //!   ConnAck signal to trigger a re-subscribe.
 
+pub mod camera;
 pub mod control_gate;
 pub mod control_subscriber;
 pub mod eip;
