@@ -526,24 +526,42 @@ endian. See [`example-mapping-camera.json`](example-mapping-camera.json).
   "camera": {
     "instance": 100,           // input assembly (camera to edge)
     "poll_interval_ms": 100,   // optional, default 100
-    "topic": "result",         // published to {base}/{location}/{name}/result
-    "fields": [                // optional, values from the result data region
+    "topic": "result",         // optional, JSON payload to {base}/{location}/{name}/result
+    "fields": [                // optional, extra values in the JSON payload
       { "key": "tool0_output",     "offset": 56, "type": "i32" },
       { "key": "capture_judgment", "offset": 60, "type": "i32" }
     ]
-  }
+  },
+  "monitoring": [              // optional, one plain value per topic
+    { "key": "total_count", "label": "Total Count", "topic": "total/count",
+      "type": "integer", "camera": { "offset": 24, "format": "u32" } },
+    { "key": "fail", "label": "Fail", "topic": "judge/fail",
+      "type": "boolean", "camera": { "offset": 2, "bit": 1 } }
+  ]
 }
 ```
 
-Every poll reads the whole assembly. A JSON object is published only when Total
-Count changes, so there is one message per inspection. The first read after the
-agent starts always publishes. If Total Count went up by more than one between
+A camera publishes in one or both of two ways:
+
+- `monitoring[]` entries, like a PLC: each value goes to its own topic as a plain
+  string formatted like Modbus telemetry (`"8"`, `"true"`), so iot-middleware can
+  store every value with a matching monitoring entry. Each entry needs a `camera`
+  binding: `offset` plus either `format` (`i32` or `u32`, 4 bytes little endian,
+  with `"type": "integer"`) or `bit` (0 to 7, with `"type": "boolean"`).
+- `camera.topic`: one JSON object with the whole header and `camera.fields`.
+
+At least one of them must be set. Every poll reads the whole assembly, and all
+messages are published only when Total Count changes, so there is one set of
+messages per inspection. The values are decoded before anything is sent: if one
+offset is past the end of the assembly, nothing of that inspection is published.
+The first read after the agent starts always publishes. If Total Count went up by more than one between
 two polls, a warning logs how many results were missed. If it went down (counter
 reset), the result is published and the reset is logged. After a lost TCP
 connection the agent reconnects and registers a new session; the last Total
 Count is kept, so the reconnect does not publish the same result again.
 
-The payload always holds the header of the assembly:
+The JSON payload always holds the header of the assembly (the same offsets work
+in `monitoring[]` bindings):
 
 - From bytes 0 to 3: `trigger_ready`, `trigger_ack`, `pass`, `fail`, `result_ready`,
   `run`, `error0`, `error1`, `cmd_complete`, `cmd_error`, `cmd_ready`,
@@ -552,13 +570,13 @@ The payload always holds the header of the assembly:
   `total_count` (u32).
 
 `fields` adds 4-byte little-endian values (`i32` or `u32`) under their `key`.
-`offset` counts from the start of the assembly, which is the byte address VS
+In both `fields` and `monitoring[]`, `offset` counts from the start of the assembly, which is the byte address VS
 Creator shows for a Byte Data Output (the result data region starts at byte 28).
 A key that is already a header key is rejected at startup. If the assembly is too
 short for a field (the camera's Input Size can be set from 2 to 1436 bytes,
 default 496), nothing is published and a warning is logged.
 
-Payload built from the unit-test fixture (header bytes read from a VS-L160CX,
+JSON payload built from the unit-test fixture (header bytes read from a VS-L160CX,
 byte 56 = 1). Keys come out sorted:
 
 ```json
@@ -704,8 +722,8 @@ with a `byte_map` in the mapping.
 ## Diagnosing a camera (`camera`)
 
 Reads a camera's input assembly once, using the camera entry from the mapping,
-and prints the session handle, a hex dump with decimal offsets, the topic and
-the JSON payload the agent would publish. Nothing is published.
+and prints the session handle, a hex dump with decimal offsets, and every topic
+and payload the agent would publish for it. Nothing is published.
 
 ```bash
 edge-client camera                          # the only camera in MQTT_MAPPING_PATH (or ./mapping.json)
@@ -714,7 +732,7 @@ edge-client camera --host 192.168.10.51     # override connection.host
 ```
 
 Use the hex dump to find the offset of a Byte Data Output before adding it to
-`fields`.
+`fields` or `monitoring[]`.
 
 ## Cross-compilation
 

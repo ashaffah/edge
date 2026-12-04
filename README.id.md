@@ -527,24 +527,43 @@ endian. Lihat [`example-mapping-camera.json`](example-mapping-camera.json).
   "camera": {
     "instance": 100,           // input assembly (kamera ke edge)
     "poll_interval_ms": 100,   // opsional, default 100
-    "topic": "result",         // di-publish ke {base}/{location}/{name}/result
-    "fields": [                // opsional, nilai dari region result data
+    "topic": "result",         // opsional, payload JSON ke {base}/{location}/{name}/result
+    "fields": [                // opsional, nilai tambahan di payload JSON
       { "key": "tool0_output",     "offset": 56, "type": "i32" },
       { "key": "capture_judgment", "offset": 60, "type": "i32" }
     ]
-  }
+  },
+  "monitoring": [              // opsional, satu nilai polos per topic
+    { "key": "total_count", "label": "Total Count", "topic": "total/count",
+      "type": "integer", "camera": { "offset": 24, "format": "u32" } },
+    { "key": "fail", "label": "Fail", "topic": "judge/fail",
+      "type": "boolean", "camera": { "offset": 2, "bit": 1 } }
+  ]
 }
 ```
 
-Tiap poll membaca seluruh assembly. Objek JSON hanya di-publish kalau Total Count
-berubah, jadi ada satu pesan per inspeksi. Pembacaan pertama setelah agent start
-selalu di-publish. Kalau Total Count naik lebih dari satu di antara dua poll,
+Kamera mem-publish dengan salah satu atau kedua cara berikut:
+
+- Entry `monitoring[]`, seperti PLC: tiap nilai ke topic sendiri sebagai string
+  polos dengan format yang sama seperti telemetry Modbus (`"8"`, `"true"`), jadi
+  iot-middleware bisa menyimpan tiap nilai lewat entry monitoring yang sama. Tiap
+  entry butuh binding `camera`: `offset` plus `format` (`i32` atau `u32`, 4 byte
+  little endian, dengan `"type": "integer"`) atau `bit` (0 sampai 7, dengan
+  `"type": "boolean"`).
+- `camera.topic`: satu objek JSON berisi seluruh header dan `camera.fields`.
+
+Minimal salah satu harus diisi. Tiap poll membaca seluruh assembly, dan semua
+pesan hanya di-publish kalau Total Count berubah, jadi ada satu set pesan per
+inspeksi. Semua nilai di-decode dulu sebelum dikirim: kalau ada offset yang
+melewati ujung assembly, tidak ada pesan dari inspeksi itu yang di-publish.
+Pembacaan pertama setelah agent start selalu di-publish. Kalau Total Count naik lebih dari satu di antara dua poll,
 warning mencatat berapa hasil yang terlewat. Kalau turun (counter di-reset),
 hasilnya tetap di-publish dan reset-nya dicatat di log. Setelah koneksi TCP
 putus, agent connect ulang dan register session baru; Total Count terakhir tetap
 disimpan, jadi reconnect tidak mem-publish hasil yang sama dua kali.
 
-Payload selalu berisi header assembly:
+Payload JSON selalu berisi header assembly (offset yang sama bisa dipakai di
+binding `monitoring[]`):
 
 - Dari byte 0 sampai 3: `trigger_ready`, `trigger_ack`, `pass`, `fail`,
   `result_ready`, `run`, `error0`, `error1`, `cmd_complete`, `cmd_error`,
@@ -553,13 +572,13 @@ Payload selalu berisi header assembly:
   `total_count` (u32).
 
 `fields` menambahkan nilai 4 byte little endian (`i32` atau `u32`) dengan nama
-`key`. `offset` dihitung dari awal assembly, sama dengan byte address yang
+`key`. Di `fields` maupun `monitoring[]`, `offset` dihitung dari awal assembly, sama dengan byte address yang
 ditampilkan VS Creator untuk Byte Data Output (region result data mulai di byte
 28). Key yang sama dengan key header ditolak saat start. Kalau assembly terlalu
 pendek untuk suatu field (Input Size kamera bisa diset 2 sampai 1436 byte,
 default 496), tidak ada yang di-publish dan warning dicatat di log.
 
-Payload yang dibangun dari fixture unit test (byte header dibaca dari VS-L160CX,
+Payload JSON yang dibangun dari fixture unit test (byte header dibaca dari VS-L160CX,
 byte 56 = 1). Key keluar dalam urutan abjad:
 
 ```json
@@ -704,8 +723,8 @@ yang bisa diperbaiki dengan `byte_map` di mapping.
 ## Diagnosa kamera (`camera`)
 
 Membaca input assembly kamera sekali, memakai entry kamera dari mapping, lalu
-mencetak session handle, hex dump dengan offset desimal, topic, dan payload JSON
-yang akan di-publish agent. Tidak ada yang di-publish.
+mencetak session handle, hex dump dengan offset desimal, serta semua topic dan
+payload yang akan di-publish agent. Tidak ada yang di-publish.
 
 ```bash
 edge-client camera                          # satu-satunya kamera di MQTT_MAPPING_PATH (atau ./mapping.json)
@@ -714,7 +733,7 @@ edge-client camera --host 192.168.10.51     # ganti connection.host
 ```
 
 Pakai hex dump untuk mencari offset Byte Data Output sebelum menambahkannya ke
-`fields`.
+`fields` atau `monitoring[]`.
 
 ## Cross-compilation
 
