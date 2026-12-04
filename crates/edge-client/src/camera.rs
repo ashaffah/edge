@@ -1,11 +1,14 @@
 //! Keyence VS series vision camera over EtherNet/IP explicit messaging.
 //!
 //! Every `camera.poll_interval_ms` the input assembly (class 0x04, attribute 3)
-//! is read with an unconnected Get_Attribute_Single. The fixed VS header and the
-//! mapping's `camera.fields` are decoded into one JSON object, published to
-//! `{base_topic}/{location}/{name}/{camera.topic}` when Total Count changes, so
-//! there is one message per inspection. The first successful read after start
-//! always publishes.
+//! is read with an unconnected Get_Attribute_Single. When Total Count changes,
+//! so once per inspection, it publishes:
+//! - each `monitoring[]` value of the camera as a plain string on its own topic,
+//!   formatted like Modbus telemetry (`"8"`, `"true"`);
+//! - if `camera.topic` is set, one JSON object with the fixed VS header and the
+//!   mapping's `camera.fields` to `{base_topic}/{location}/{name}/{camera.topic}`.
+//!
+//! The first successful read after start always publishes.
 //!
 //! On a transport error the TCP connection is dropped and a new session is
 //! registered after a backoff. The last Total Count is kept across reconnects,
@@ -29,7 +32,9 @@ use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use crate::eip::Session;
-use crate::shared::{CameraField, CameraFieldType, DeviceConnection, DeviceEntry, DeviceType};
+use crate::shared::{
+    CameraField, CameraFieldType, DataType, DeviceConnection, DeviceEntry, DeviceType,
+};
 
 const ASSEMBLY_CLASS: u8 = 0x04;
 const ASSEMBLY_DATA_ATTRIBUTE: u8 = 0x03;
@@ -50,9 +55,33 @@ pub struct CameraDevice {
     pub port: u16,
     pub instance: u8,
     pub poll_interval: Duration,
+    /// Full MQTT topic of the JSON payload, if one is published.
+    pub topic: Option<String>,
+    pub fields: Vec<CameraField>,
+    /// `monitoring[]` values, each published on its own topic.
+    pub values: Vec<TopicValue>,
+}
+
+/// One `monitoring[]` value of a camera.
+#[derive(Debug, Clone)]
+pub struct TopicValue {
+    pub key: String,
     /// Full MQTT topic.
     pub topic: String,
-    pub fields: Vec<CameraField>,
+    pub source: ValueSource,
+}
+
+/// Where a [`TopicValue`] sits in the input assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueSource {
+    Word {
+        offset: usize,
+        format: CameraFieldType,
+    },
+    Bit {
+        offset: usize,
+        bit: u8,
+    },
 }
 
 /// Fixed header of the VS input assembly, as laid out in the camera's EDS.
@@ -119,25 +148,46 @@ pub fn parse_header(data: &[u8]) -> Result<Header> {
 pub fn payload(header: &Header, data: &[u8], fields: &[CameraField]) -> Result<Value> {
     let mut object = header_object(header);
     for field in fields {
-        let offset = usize::from(field.offset);
-        let bytes: [u8; 4] = data
-            .get(offset..offset + 4)
-            .and_then(|b| b.try_into().ok())
-            .with_context(|| {
+        let value = read_word(data, usize::from(field.offset), field.kind)
+            .with_context(|| format!("field {:?}", field.key))?;
+        object.insert(field.key.clone(), Value::from(value));
+    }
+    Ok(Value::Object(object))
+}
+
+/// Format a `monitoring[]` value the way Modbus telemetry does: an integer
+/// without decimals, a boolean as `true`/`false`.
+pub fn format_value(data: &[u8], source: ValueSource) -> Result<String> {
+    match source {
+        ValueSource::Word { offset, format } => Ok(read_word(data, offset, format)?.to_string()),
+        ValueSource::Bit { offset, bit } => {
+            let byte = data.get(offset).with_context(|| {
                 format!(
-                    "field {:?} needs bytes {offset}..{} but the assembly is {} bytes",
-                    field.key,
-                    offset + 4,
+                    "needs byte {offset} but the assembly is {} bytes",
                     data.len()
                 )
             })?;
-        let value = match field.kind {
-            CameraFieldType::I32 => Value::from(i32::from_le_bytes(bytes)),
-            CameraFieldType::U32 => Value::from(u32::from_le_bytes(bytes)),
-        };
-        object.insert(field.key.clone(), value);
+            Ok((byte & (1 << bit) != 0).to_string())
+        }
     }
-    Ok(Value::Object(object))
+}
+
+/// 4-byte little-endian value at `offset`.
+fn read_word(data: &[u8], offset: usize, format: CameraFieldType) -> Result<i64> {
+    let bytes: [u8; 4] = data
+        .get(offset..offset + 4)
+        .and_then(|b| b.try_into().ok())
+        .with_context(|| {
+            format!(
+                "needs bytes {offset}..{} but the assembly is {} bytes",
+                offset + 4,
+                data.len()
+            )
+        })?;
+    Ok(match format {
+        CameraFieldType::I32 => i64::from(i32::from_le_bytes(bytes)),
+        CameraFieldType::U32 => i64::from(u32::from_le_bytes(bytes)),
+    })
 }
 
 fn header_object(header: &Header) -> Map<String, Value> {
@@ -170,8 +220,10 @@ fn count_change(last: Option<u32>, now: u32) -> CountChange {
 }
 
 /// Collect and check every `device_type: "camera"` entry. Fails on a camera
-/// without an `ethernet_ip` connection or `camera` block, or with field keys
-/// that are duplicated or clash with a header key.
+/// without an `ethernet_ip` connection or `camera` block, with nothing to
+/// publish, with field keys that are duplicated or clash with a header key, or
+/// with a `monitoring[]` entry whose `camera` binding is missing or does not
+/// match its type.
 pub fn build(base_topic: &str, devices: &[DeviceEntry]) -> Result<Vec<CameraDevice>> {
     devices
         .iter()
@@ -191,6 +243,15 @@ fn from_entry(base_topic: &str, d: &DeviceEntry) -> Result<CameraDevice> {
     ensure!(
         cfg.poll_interval_ms > 0,
         "camera.poll_interval_ms must be greater than 0"
+    );
+
+    ensure!(
+        cfg.topic.is_some() || !d.monitoring.is_empty(),
+        "nothing to publish: set camera.topic or add monitoring entries"
+    );
+    ensure!(
+        cfg.topic.is_some() || cfg.fields.is_empty(),
+        "camera.fields go into the camera.topic payload, so they need camera.topic"
     );
 
     let header_keys = header_object(&Header::default());
@@ -214,9 +275,49 @@ fn from_entry(base_topic: &str, d: &DeviceEntry) -> Result<CameraDevice> {
         port: *port,
         instance: cfg.instance,
         poll_interval: Duration::from_millis(cfg.poll_interval_ms),
-        topic: format!("{base_topic}/{}/{}/{}", d.location, d.name, cfg.topic),
+        topic: cfg
+            .topic
+            .as_ref()
+            .map(|t| format!("{base_topic}/{}/{}/{t}", d.location, d.name)),
         fields: cfg.fields.clone(),
+        values: d
+            .monitoring
+            .iter()
+            .map(|p| {
+                Ok(TopicValue {
+                    key: p.key.clone(),
+                    topic: format!("{base_topic}/{}/{}/{}", d.location, d.name, p.topic),
+                    source: value_source(p).with_context(|| format!("monitoring {:?}", p.key))?,
+                })
+            })
+            .collect::<Result<_>>()?,
     })
+}
+
+fn value_source(p: &crate::shared::Param) -> Result<ValueSource> {
+    let b = p
+        .camera
+        .as_ref()
+        .context("needs a \"camera\" binding (offset plus format or bit)")?;
+    let offset = usize::from(b.offset);
+    match (b.format, b.bit) {
+        (Some(format), None) => {
+            ensure!(
+                p.data_type == DataType::Integer,
+                "a camera \"format\" binding needs \"type\": \"integer\""
+            );
+            Ok(ValueSource::Word { offset, format })
+        }
+        (None, Some(bit)) => {
+            ensure!(bit < 8, "camera bit must be 0 to 7, got {bit}");
+            ensure!(
+                p.data_type == DataType::Boolean,
+                "a camera \"bit\" binding needs \"type\": \"boolean\""
+            );
+            Ok(ValueSource::Bit { offset, bit })
+        }
+        _ => bail!("a camera binding needs exactly one of \"format\" or \"bit\""),
+    }
 }
 
 /// Run one polling loop per camera. Stays pending when there is none.
@@ -320,11 +421,12 @@ async fn publish_if_changed(
     if change == CountChange::Unchanged {
         return Ok(());
     }
-    let body = serde_json::to_vec(&payload(&header, data, &cam.fields)?)?;
-    client
-        .publish(&cam.topic, qos, false, body)
-        .await
-        .context("MQTT publish")?;
+    for (topic, body) in messages(cam, &header, data)? {
+        client
+            .publish(topic, qos, false, body)
+            .await
+            .context("MQTT publish")?;
+    }
 
     let id = &cam.device_id;
     match change {
@@ -341,6 +443,28 @@ async fn publish_if_changed(
     }
     *last_count = Some(now);
     Ok(())
+}
+
+/// Every message of one inspection as (topic, payload): the `monitoring[]`
+/// values, then the JSON payload if `camera.topic` is set. Decoding happens
+/// before anything is published, so a bad offset publishes nothing rather than
+/// part of an inspection.
+fn messages<'a>(
+    cam: &'a CameraDevice,
+    header: &Header,
+    data: &[u8],
+) -> Result<Vec<(&'a str, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(cam.values.len() + 1);
+    for v in &cam.values {
+        let value =
+            format_value(data, v.source).with_context(|| format!("monitoring {:?}", v.key))?;
+        out.push((v.topic.as_str(), value.into_bytes()));
+    }
+    if let Some(topic) = &cam.topic {
+        let body = serde_json::to_vec(&payload(header, data, &cam.fields)?)?;
+        out.push((topic.as_str(), body));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -363,8 +487,8 @@ pub struct CameraArgs {
     host: Option<String>,
 }
 
-/// Read the input assembly once and print a hex dump, the decoded payload and
-/// its topic. Nothing is published.
+/// Read the input assembly once and print a hex dump and every message the
+/// agent would publish for it. Nothing is published.
 pub async fn diagnose(args: CameraArgs) -> Result<()> {
     dotenvy::dotenv().ok();
     let path = args.mapping.unwrap_or_else(|| {
@@ -408,9 +532,10 @@ pub async fn diagnose(args: CameraArgs) -> Result<()> {
     println!("read {} bytes (offsets in decimal):", data.len());
     print!("{}", hex_dump(&data));
     let header = parse_header(&data)?;
-    let body = payload(&header, &data, &cam.fields)?;
-    println!("topic   {}", cam.topic);
-    println!("payload {}", serde_json::to_string_pretty(&body)?);
+    println!("messages the agent would publish for this inspection:");
+    for (topic, body) in messages(&cam, &header, &data)? {
+        println!("  {topic}  {}", String::from_utf8_lossy(&body));
+    }
     Ok(())
 }
 
@@ -538,16 +663,29 @@ mod tests {
     }
 
     fn camera_entry(camera: &str) -> DeviceEntry {
+        camera_entry_with(camera, "[]")
+    }
+
+    fn camera_entry_with(camera: &str, monitoring: &str) -> DeviceEntry {
         serde_json::from_str(&format!(
             r#"{{
                 "device_type": "camera", "device_id": "cam1",
                 "location": "area2", "name": "vision_1",
                 "connection": {{ "type": "ethernet_ip", "host": "192.168.10.50" }},
-                "camera": {camera}
+                "camera": {camera},
+                "monitoring": {monitoring}
             }}"#
         ))
         .unwrap()
     }
+
+    /// `monitoring[]` with Total Count (u32 at 24) and Fail (byte 2 bit 1).
+    const MONITORING: &str = r#"[
+        { "key": "total_count", "label": "Total Count", "topic": "total/count",
+          "type": "integer", "camera": { "offset": 24, "format": "u32" } },
+        { "key": "fail", "label": "Fail", "topic": "judge/fail",
+          "type": "boolean", "camera": { "offset": 2, "bit": 1 } }
+    ]"#;
 
     #[test]
     fn build_resolves_topic_and_connection() {
@@ -557,7 +695,11 @@ mod tests {
         );
         let cams = build("acme/site", &[entry]).unwrap();
         assert_eq!(cams.len(), 1);
-        assert_eq!(cams[0].topic, "acme/site/area2/vision_1/result");
+        assert_eq!(
+            cams[0].topic.as_deref(),
+            Some("acme/site/area2/vision_1/result")
+        );
+        assert!(cams[0].values.is_empty());
         assert_eq!(cams[0].port, 44818);
         assert_eq!(cams[0].poll_interval, Duration::from_millis(100));
     }
@@ -590,6 +732,115 @@ mod tests {
             unit_id: 1,
         };
         assert!(build("acme/site", &[wrong_conn]).is_err());
+    }
+
+    #[test]
+    fn build_resolves_monitoring_values() {
+        let entry = camera_entry_with(r#"{ "instance": 100 }"#, MONITORING);
+        let cam = &build("acme/site", &[entry]).unwrap()[0];
+        assert!(cam.topic.is_none());
+        assert_eq!(cam.values.len(), 2);
+        assert_eq!(cam.values[0].topic, "acme/site/area2/vision_1/total/count");
+        assert_eq!(
+            cam.values[0].source,
+            ValueSource::Word {
+                offset: 24,
+                format: CameraFieldType::U32
+            }
+        );
+        assert_eq!(cam.values[1].topic, "acme/site/area2/vision_1/judge/fail");
+        assert_eq!(cam.values[1].source, ValueSource::Bit { offset: 2, bit: 1 });
+    }
+
+    #[test]
+    fn build_rejects_bad_monitoring_bindings() {
+        let bad = [
+            // no camera binding
+            r#"{ "key": "x", "label": "X", "topic": "x", "type": "integer" }"#,
+            // both format and bit
+            r#"{ "key": "x", "label": "X", "topic": "x", "type": "integer",
+                 "camera": { "offset": 24, "format": "u32", "bit": 1 } }"#,
+            // neither format nor bit
+            r#"{ "key": "x", "label": "X", "topic": "x", "type": "integer",
+                 "camera": { "offset": 24 } }"#,
+            // bit out of range
+            r#"{ "key": "x", "label": "X", "topic": "x", "type": "boolean",
+                 "camera": { "offset": 2, "bit": 8 } }"#,
+            // bit with a non-boolean type
+            r#"{ "key": "x", "label": "X", "topic": "x", "type": "integer",
+                 "camera": { "offset": 2, "bit": 1 } }"#,
+            // format with a non-integer type
+            r#"{ "key": "x", "label": "X", "topic": "x", "type": "float",
+                 "camera": { "offset": 24, "format": "u32" } }"#,
+        ];
+        for param in bad {
+            let entry = camera_entry_with(r#"{ "instance": 100 }"#, &format!("[{param}]"));
+            assert!(build("acme/site", &[entry]).is_err(), "accepted {param}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_camera_with_nothing_to_publish() {
+        let nothing = camera_entry(r#"{ "instance": 100 }"#);
+        assert!(build("acme/site", &[nothing]).is_err());
+        let fields_without_topic = camera_entry_with(
+            r#"{ "instance": 100,
+                 "fields": [{ "key": "tool0_output", "offset": 56, "type": "i32" }] }"#,
+            MONITORING,
+        );
+        assert!(build("acme/site", &[fields_without_topic]).is_err());
+    }
+
+    #[test]
+    fn format_value_cases() {
+        let mut data = fixture();
+        data[60..64].copy_from_slice(&(-3i32).to_le_bytes());
+        let word = |offset, format| format_value(&data, ValueSource::Word { offset, format });
+        let bit = |offset, bit| format_value(&data, ValueSource::Bit { offset, bit });
+        assert_eq!(word(24, CameraFieldType::U32).unwrap(), "8");
+        assert_eq!(word(60, CameraFieldType::I32).unwrap(), "-3");
+        assert_eq!(bit(2, 1).unwrap(), "true");
+        assert_eq!(bit(2, 0).unwrap(), "false");
+        assert!(word(494, CameraFieldType::U32).is_err());
+        assert!(bit(496, 0).is_err());
+    }
+
+    #[test]
+    fn messages_lists_values_then_json() {
+        let entry = camera_entry_with(
+            r#"{ "instance": 100, "topic": "result",
+                 "fields": [{ "key": "tool0_output", "offset": 56, "type": "i32" }] }"#,
+            MONITORING,
+        );
+        let cam = &build("acme/site", &[entry]).unwrap()[0];
+        let data = fixture();
+        let msgs = messages(cam, &parse_header(&data).unwrap(), &data).unwrap();
+        let topics: Vec<&str> = msgs.iter().map(|(t, _)| *t).collect();
+        assert_eq!(
+            topics,
+            [
+                "acme/site/area2/vision_1/total/count",
+                "acme/site/area2/vision_1/judge/fail",
+                "acme/site/area2/vision_1/result",
+            ]
+        );
+        assert_eq!(msgs[0].1, b"8");
+        assert_eq!(msgs[1].1, b"true");
+        let json: Value = serde_json::from_slice(&msgs[2].1).unwrap();
+        assert_eq!(json["tool0_output"], 1);
+    }
+
+    #[test]
+    fn messages_is_all_or_nothing() {
+        // The JSON part is fine, but one value points past the end of the assembly.
+        let entry = camera_entry_with(
+            r#"{ "instance": 100, "topic": "result" }"#,
+            r#"[{ "key": "x", "label": "X", "topic": "x", "type": "integer",
+                  "camera": { "offset": 600, "format": "u32" } }]"#,
+        );
+        let cam = &build("acme/site", &[entry]).unwrap()[0];
+        let data = fixture();
+        assert!(messages(cam, &parse_header(&data).unwrap(), &data).is_err());
     }
 
     #[test]
@@ -639,8 +890,9 @@ mod tests {
             port: addr.port(),
             instance: 100,
             poll_interval: Duration::from_millis(5),
-            topic: "acme/site/area2/vision_1/result".into(),
+            topic: Some("acme/site/area2/vision_1/result".into()),
             fields: fixture_fields(),
+            values: vec![],
         };
         let (tx, rx) = flume::bounded(16);
         let client = AsyncClient::from_senders(tx);
@@ -662,5 +914,42 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(rx.is_empty(), "unexpected extra publish");
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn publish_if_changed_sends_every_value_once_per_count() {
+        let entry = camera_entry_with(r#"{ "instance": 100 }"#, MONITORING);
+        let cam = build("acme/site", &[entry]).unwrap().remove(0);
+        let (tx, rx) = flume::bounded(16);
+        let client = AsyncClient::from_senders(tx);
+        let mut last = None;
+
+        publish_if_changed(&client, &cam, QoS::AtMostOnce, &fixture(), &mut last)
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Ok(rumqttc::Request::Publish(p)) = rx.try_recv() {
+            got.push((p.topic, String::from_utf8(p.payload.to_vec()).unwrap()));
+        }
+        assert_eq!(
+            got,
+            [
+                (
+                    "acme/site/area2/vision_1/total/count".to_string(),
+                    "8".to_string()
+                ),
+                (
+                    "acme/site/area2/vision_1/judge/fail".to_string(),
+                    "true".to_string()
+                ),
+            ]
+        );
+        assert_eq!(last, Some(8));
+
+        // Same Total Count: nothing new.
+        publish_if_changed(&client, &cam, QoS::AtMostOnce, &fixture(), &mut last)
+            .await
+            .unwrap();
+        assert!(rx.is_empty());
     }
 }

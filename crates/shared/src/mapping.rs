@@ -103,6 +103,11 @@ pub struct Param {
     /// device can switch formats without a mapping change. edge-client ignores it.
     #[serde(default)]
     pub json_field: Option<String>,
+    /// Only for `monitoring[]` of a `device_type: "camera"`: where the value sits
+    /// in the camera's input assembly. edge-client publishes it to the param's
+    /// topic once per inspection.
+    #[serde(default)]
+    pub camera: Option<CameraBinding>,
 }
 
 /// Topic where edge-client publishes the readback value of a `set[]` /
@@ -1246,10 +1251,13 @@ pub struct WeigherCommand {
 /// Camera config for `device_type: "camera"`.
 ///
 /// edge-client reads the input assembly (class 0x04, attribute 3) of
-/// `instance` every `poll_interval_ms` and publishes one JSON object to
-/// `{base_topic}/{location}/{name}/{topic}` each time the camera's Total Count
-/// changes. The fixed VS header (status bits, error codes, program, Total
-/// Count) is always decoded; `fields` adds values from the result data region.
+/// `instance` every `poll_interval_ms`. Each time the camera's Total Count
+/// changes it publishes:
+/// - every `monitoring[]` entry of the device (each with a [`CameraBinding`])
+///   as a plain value on its own topic, like Modbus telemetry;
+/// - if `topic` is set, one JSON object to `{base_topic}/{location}/{name}/{topic}`
+///   with the fixed VS header (status bits, error codes, program, Total Count)
+///   and the values in `fields`.
 ///
 /// ```json
 /// {
@@ -1268,10 +1276,33 @@ pub struct CameraConfig {
     pub instance: u8,
     #[serde(default = "default_camera_poll_interval_ms")]
     pub poll_interval_ms: u64,
-    /// Topic suffix under `{base_topic}/{location}/{name}/`.
-    pub topic: String,
+    /// Topic suffix under `{base_topic}/{location}/{name}/` for the JSON
+    /// payload. Unset means no JSON payload.
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// Extra values in the JSON payload. Needs `topic`.
     #[serde(default)]
     pub fields: Vec<CameraField>,
+}
+
+/// Where a camera `monitoring[]` value sits in the input assembly: a 4-byte
+/// little-endian value (`format`, for `"type": "integer"`) or one bit (`bit`,
+/// for `"type": "boolean"`) at byte `offset`. Exactly one of the two is set.
+///
+/// ```json
+/// { "offset": 24, "format": "u32" }
+/// { "offset": 2, "bit": 1 }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraBinding {
+    /// Byte offset from the start of the assembly.
+    pub offset: u16,
+    #[serde(default)]
+    pub format: Option<CameraFieldType>,
+    /// Bit number in the byte, 0 to 7.
+    #[serde(default)]
+    pub bit: Option<u8>,
 }
 
 /// A value read from the camera's input assembly and added to the payload
@@ -1645,7 +1676,7 @@ mod device_mapping_tests {
         let cfg = cam.camera.as_ref().expect("camera block");
         assert_eq!(cfg.instance, 100);
         assert_eq!(cfg.poll_interval_ms, 100);
-        assert_eq!(cfg.topic, "result");
+        assert_eq!(cfg.topic.as_deref(), Some("result"));
         assert_eq!(cfg.fields[0].offset, 56);
         assert_eq!(cfg.fields[0].kind, CameraFieldType::I32);
     }
@@ -1655,6 +1686,36 @@ mod device_mapping_tests {
         // A typo such as "intervall_ms" must fail instead of silently using the default.
         let json = camera_json(r#"{ "instance": 100, "topic": "result", "intervall_ms": 50 }"#);
         assert!(serde_json::from_str::<DeviceMapping>(&json).is_err());
+    }
+
+    #[test]
+    fn camera_monitoring_binding_deserializes() {
+        let json = r#"{
+            "base_topic": "acme/site",
+            "devices": [{
+                "device_type": "camera",
+                "device_id": "cam1",
+                "location": "area2",
+                "name": "vision_1",
+                "connection": { "type": "ethernet_ip", "host": "192.168.10.50" },
+                "camera": { "instance": 100 },
+                "monitoring": [
+                    { "key": "total_count", "label": "Total Count", "topic": "total/count",
+                      "type": "integer", "camera": { "offset": 24, "format": "u32" } },
+                    { "key": "fail", "label": "Fail", "topic": "judge/fail",
+                      "type": "boolean", "camera": { "offset": 2, "bit": 1 } }
+                ]
+            }]
+        }"#;
+        let dm: DeviceMapping = serde_json::from_str(json).unwrap();
+        let cam = &dm.devices[0];
+        assert!(cam.camera.as_ref().unwrap().topic.is_none());
+        let word = cam.monitoring[0].camera.as_ref().unwrap();
+        assert_eq!(word.offset, 24);
+        assert_eq!(word.format, Some(CameraFieldType::U32));
+        assert_eq!(word.bit, None);
+        let bit = cam.monitoring[1].camera.as_ref().unwrap();
+        assert_eq!((bit.offset, bit.bit, bit.format), (2, Some(1), None));
     }
 
     #[test]
