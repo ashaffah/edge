@@ -14,15 +14,21 @@
 //! registered after a backoff. The last Total Count is kept across reconnects,
 //! so a reconnect alone does not publish the same result twice.
 //!
-//! This module never writes the output assembly. The camera's "Result Handshake
+//! The agent never writes the output assembly. The camera's "Result Handshake
 //! Enable" must stay off, because no Result Ack is ever sent.
 //!
-//! Diagnostic subcommand: `edge-client camera` reads the assembly once and
-//! prints it with the payload the agent would publish.
+//! Diagnostic subcommand, nothing is published:
+//!   edge-client camera                        # read once, print the messages the agent would publish
+//!   edge-client camera --scan                 # find EtherNet/IP devices (ListIdentity broadcast)
+//!   edge-client camera --scan --host 192.168.10.255   # scan one subnet or one device
+//!   edge-client camera --watch                # print every header change until Ctrl+C
+//!   edge-client camera --send trigger         # pulse one command bit of the output assembly
+//!   edge-client camera --send program-load --program 3
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rumqttc::{AsyncClient, QoS};
@@ -31,7 +37,7 @@ use serde_json::{Map, Value};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
-use crate::eip::Session;
+use crate::eip::{self, Session};
 use crate::shared::{
     CameraField, CameraFieldType, DataType, DeviceConnection, DeviceEntry, DeviceType,
 };
@@ -489,6 +495,11 @@ fn messages<'a>(
 // Diagnostic subcommand
 // ---------------------------------------------------------------------------
 
+/// Output assembly of the VS series (scanner to camera), from its EDS.
+const OUTPUT_INSTANCE: u8 = 101;
+const EIP_PORT: u16 = 44818;
+const SCAN_WAIT: Duration = Duration::from_secs(2);
+
 #[derive(clap::Args)]
 pub struct CameraArgs {
     /// Mapping file or directory. Default: MQTT_MAPPING_PATH from the
@@ -501,22 +512,166 @@ pub struct CameraArgs {
     device: Option<String>,
 
     /// Connect to this host instead of connection.host from the mapping.
+    /// With --scan: the address to send ListIdentity to.
     #[arg(long)]
     host: Option<String>,
+
+    /// Find EtherNet/IP devices: send ListIdentity to --host (default
+    /// 255.255.255.255) and print every reply. Needs no mapping.
+    #[arg(long, conflicts_with_all = ["watch", "send"])]
+    scan: bool,
+
+    /// Read the input assembly every poll interval and print a line each
+    /// time a header bit or value changes, until Ctrl+C.
+    #[arg(long, conflicts_with = "send")]
+    watch: bool,
+
+    /// Set one command bit in output assembly 101, wait for the camera's
+    /// acknowledge in the input assembly, then clear the bit again. Asks for
+    /// confirmation first.
+    #[arg(long, value_enum)]
+    send: Option<CameraCommand>,
+
+    /// Program number for --send program-load.
+    #[arg(long, requires = "send")]
+    program: Option<u32>,
+
+    /// Do not ask for confirmation before --send.
+    #[arg(long, requires = "send")]
+    yes: bool,
 }
 
+/// Command bits of the VS output assembly, from its EDS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CameraCommand {
+    Trigger,
+    Reset,
+    Error0Clear,
+    Error1Clear,
+    GoRun,
+    GoSetting,
+    ProgramLoad,
+}
+
+impl CameraCommand {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Trigger => "Trigger",
+            Self::Reset => "Reset",
+            Self::Error0Clear => "Error0 Clear",
+            Self::Error1Clear => "Error1 Clear",
+            Self::GoRun => "Go to Run",
+            Self::GoSetting => "Go to Setting",
+            Self::ProgramLoad => "Program Load Execute",
+        }
+    }
+
+    /// (byte, bit) in the output assembly.
+    fn bit(self) -> (usize, u8) {
+        match self {
+            Self::Trigger => (0, 0),
+            Self::Reset => (1, 2),
+            Self::Error0Clear => (2, 6),
+            Self::Error1Clear => (2, 7),
+            Self::GoRun => (2, 4),
+            Self::GoSetting => (2, 5),
+            Self::ProgramLoad => (3, 4),
+        }
+    }
+
+    /// The header state that shows the camera acted on the command. `None`
+    /// for Reset, which has no acknowledge bit in the EDS.
+    fn ack(self) -> Option<&'static str> {
+        match self {
+            Self::Trigger => Some("trigger_ack=true"),
+            Self::Reset => None,
+            Self::Error0Clear => Some("error0=false"),
+            Self::Error1Clear => Some("error1=false"),
+            Self::GoRun => Some("run=true"),
+            Self::GoSetting => Some("run=false"),
+            Self::ProgramLoad => Some("program_load_complete=true"),
+        }
+    }
+
+    fn acked(self, h: &Header) -> bool {
+        match self {
+            Self::Trigger => h.trigger_ack,
+            Self::Reset => false,
+            Self::Error0Clear => !h.error0,
+            Self::Error1Clear => !h.error1,
+            Self::GoRun => h.run,
+            Self::GoSetting => !h.run,
+            Self::ProgramLoad => h.program_load_complete,
+        }
+    }
+}
+
+/// Timing of a command pulse.
+#[derive(Debug, Clone, Copy)]
+struct PulseTiming {
+    /// Interval between input assembly reads while waiting for the ack.
+    poll: Duration,
+    /// Longest wait for the ack before the bit is cleared anyway.
+    ack_timeout: Duration,
+    /// How long a command without an ack bit stays set.
+    hold: Duration,
+}
+
+const PULSE_TIMING: PulseTiming = PulseTiming {
+    poll: Duration::from_millis(20),
+    ack_timeout: Duration::from_secs(5),
+    hold: Duration::from_millis(200),
+};
+
 /// Read the input assembly once and print a hex dump and every message the
-/// agent would publish for it. Nothing is published.
+/// agent would publish for it, or run the --scan, --watch or --send mode.
+/// Nothing is published to MQTT.
 pub async fn diagnose(args: CameraArgs) -> Result<()> {
+    if args.scan {
+        return scan(args.host.as_deref().unwrap_or("255.255.255.255")).await;
+    }
+    match (args.send, args.program) {
+        (Some(CameraCommand::ProgramLoad), None) => {
+            bail!("--send program-load needs --program N")
+        }
+        (Some(cmd), Some(_)) if cmd != CameraCommand::ProgramLoad => {
+            bail!("--program only applies to --send program-load")
+        }
+        _ => {}
+    }
+
+    let cam = mapped_camera(args.mapping, args.device, args.host)?;
+    println!(
+        "camera {} at {}:{}, assembly instance {}",
+        cam.device_id, cam.host, cam.port, cam.instance
+    );
+    let mut session = Session::connect(&cam.host, cam.port, REQUEST_TIMEOUT).await?;
+    println!("session handle {:#010x}", session.handle());
+
+    if args.watch {
+        return watch(&mut session, &cam).await;
+    }
+    if let Some(cmd) = args.send {
+        return send(&mut session, &cam, cmd, args.program, args.yes).await;
+    }
+    read_once(&mut session, &cam).await
+}
+
+/// The camera to diagnose, from the mapping.
+fn mapped_camera(
+    mapping: Option<PathBuf>,
+    device: Option<String>,
+    host: Option<String>,
+) -> Result<CameraDevice> {
     dotenvy::dotenv().ok();
-    let path = args.mapping.unwrap_or_else(|| {
+    let path = mapping.unwrap_or_else(|| {
         std::env::var("MQTT_MAPPING_PATH")
             .unwrap_or_else(|_| "./mapping.json".to_string())
             .into()
     });
     let mapping = crate::settings::load_mapping(&path)?;
     let cameras = build(&mapping.base_topic, &mapping.devices)?;
-    let mut cam = match args.device {
+    let mut cam = match device {
         Some(id) => cameras
             .into_iter()
             .find(|c| c.device_id == id)
@@ -532,29 +687,350 @@ pub async fn diagnose(args: CameraArgs) -> Result<()> {
             }
         },
     };
-    if let Some(host) = args.host {
+    if let Some(host) = host {
         cam.host = host;
     }
+    Ok(cam)
+}
 
-    println!(
-        "camera {} at {}:{}, assembly instance {}",
-        cam.device_id, cam.host, cam.port, cam.instance
-    );
-    let mut session = Session::connect(&cam.host, cam.port, REQUEST_TIMEOUT).await?;
-    println!("session handle {:#010x}", session.handle());
-    let data = session
-        .get_attribute_single(ASSEMBLY_CLASS, cam.instance, ASSEMBLY_DATA_ATTRIBUTE)
-        .await?
-        .map_err(|status| anyhow!("camera refused the read: {status}"))?;
-
+async fn read_once(session: &mut Session, cam: &CameraDevice) -> Result<()> {
+    let data = read_input(session, cam.instance).await?;
     println!("read {} bytes (offsets in decimal):", data.len());
     print!("{}", hex_dump(&data));
     let header = parse_header(&data)?;
     println!("messages the agent would publish for this inspection:");
-    for (topic, body) in messages(&cam, &header, &data)? {
+    for (topic, body) in messages(cam, &header, &data)? {
         println!("  {topic}  {}", String::from_utf8_lossy(&body));
     }
+
+    // Shows whether the output assembly is reachable with explicit messaging
+    // at all, before anything is written with --send.
+    match session
+        .get_attribute_single(ASSEMBLY_CLASS, OUTPUT_INSTANCE, ASSEMBLY_DATA_ATTRIBUTE)
+        .await?
+    {
+        Ok(out) => {
+            println!(
+                "output assembly {OUTPUT_INSTANCE}: {} bytes, first {}:",
+                out.len(),
+                out.len().min(16)
+            );
+            print!("{}", hex_dump(&out[..out.len().min(16)]));
+        }
+        Err(status) => println!("output assembly {OUTPUT_INSTANCE}: read refused, {status}"),
+    }
     Ok(())
+}
+
+async fn read_input(session: &mut Session, instance: u8) -> Result<Vec<u8>> {
+    session
+        .get_attribute_single(ASSEMBLY_CLASS, instance, ASSEMBLY_DATA_ATTRIBUTE)
+        .await?
+        .map_err(|status| anyhow!("camera refused the read: {status}"))
+}
+
+async fn read_input_header(session: &mut Session, instance: u8) -> Result<Header> {
+    parse_header(&read_input(session, instance).await?)
+}
+
+async fn scan(target: &str) -> Result<()> {
+    println!(
+        "sending ListIdentity to {target}:{EIP_PORT}, waiting {}s for replies",
+        SCAN_WAIT.as_secs()
+    );
+    let replies = eip::list_identity(target, EIP_PORT, SCAN_WAIT).await?;
+    for (from, reply) in &replies {
+        match reply {
+            Ok(id) => println!(
+                "{:<15}  vendor {}  type {}  product {}  rev {}.{}  serial {:#010x}  status {:#06x}  {:?}",
+                from.ip(),
+                id.vendor_id,
+                id.device_type,
+                id.product_code,
+                id.revision.0,
+                id.revision.1,
+                id.serial,
+                id.status,
+                id.product_name
+            ),
+            Err(e) => println!("{:<15}  unreadable reply: {e:#}", from.ip()),
+        }
+    }
+    if replies.is_empty() {
+        println!(
+            "no replies. The PC must be on the camera's subnet. With several network \
+             cards, scan the subnet broadcast address with --host (e.g. 192.168.10.255)."
+        );
+    } else {
+        println!("{} device(s) replied", replies.len());
+    }
+    Ok(())
+}
+
+async fn watch(session: &mut Session, cam: &CameraDevice) -> Result<()> {
+    println!(
+        "watching assembly {} every {:?}, Ctrl+C to stop",
+        cam.instance, cam.poll_interval
+    );
+    let started = Instant::now();
+    let mut ticker = tokio::time::interval(cam.poll_interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last: Option<Header> = None;
+    loop {
+        ticker.tick().await;
+        let header = read_input_header(session, cam.instance).await?;
+        let line = match &last {
+            None => header_line(&header),
+            Some(prev) => {
+                let changes = header_changes(prev, &header);
+                if changes.is_empty() {
+                    continue;
+                }
+                changes.join("  ")
+            }
+        };
+        println!("{:>9.3}s  {line}", started.elapsed().as_secs_f64());
+        last = Some(header);
+    }
+}
+
+/// Every header field as `key=value`.
+fn header_line(h: &Header) -> String {
+    header_object(h)
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Fields that differ, as `key=new (was old)`.
+fn header_changes(old: &Header, new: &Header) -> Vec<String> {
+    let old = header_object(old);
+    header_object(new)
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let was = &old[&k];
+            (*was != v).then(|| format!("{k}={v} (was {was})"))
+        })
+        .collect()
+}
+
+/// What --send writes: the output assembly with the command bit set, and the
+/// same assembly with the bit cleared again.
+#[derive(Debug)]
+struct SendPlan {
+    cmd: CameraCommand,
+    set: Vec<u8>,
+    clear: Vec<u8>,
+    /// The output assembly could not be read: the frames start from zeros.
+    base_read_error: Option<eip::CipStatus>,
+    /// The command bit was already set in the output assembly.
+    already_set: bool,
+    before: Header,
+}
+
+/// Read both assemblies and build the frames. Nothing is written.
+async fn plan_send(
+    session: &mut Session,
+    input_instance: u8,
+    cmd: CameraCommand,
+    program: Option<u32>,
+) -> Result<SendPlan> {
+    let input = read_input(session, input_instance).await?;
+    let before = parse_header(&input)?;
+    // The frames start from the current output assembly so that other bits
+    // (Trigger Disable, Result Handshake Enable, ...) keep their value.
+    let (base, base_read_error) = match session
+        .get_attribute_single(ASSEMBLY_CLASS, OUTPUT_INSTANCE, ASSEMBLY_DATA_ATTRIBUTE)
+        .await?
+    {
+        Ok(out) => (out, None),
+        Err(status) => (vec![0; input.len()], Some(status)),
+    };
+
+    let (byte, bit) = cmd.bit();
+    let mask = 1u8 << bit;
+    let needed = if cmd == CameraCommand::ProgramLoad {
+        12
+    } else {
+        byte + 1
+    };
+    ensure!(
+        base.len() >= needed,
+        "output assembly is {} bytes, {} needs {needed}",
+        base.len(),
+        cmd.name()
+    );
+    let already_set = base[byte] & mask != 0;
+    let mut clear = base;
+    clear[byte] &= !mask;
+    let mut set = clear.clone();
+    set[byte] |= mask;
+    if let Some(program) = program {
+        set[8..12].copy_from_slice(&program.to_le_bytes());
+    }
+    Ok(SendPlan {
+        cmd,
+        set,
+        clear,
+        base_read_error,
+        already_set,
+        before,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AckOutcome {
+    Seen(Duration),
+    TimedOut,
+    /// The command has no ack bit; it was held for [`PulseTiming::hold`].
+    Held,
+}
+
+/// Write the set frame, wait for the ack, then write the clear frame. The
+/// clear frame is written even when waiting fails, so the bit does not stay
+/// set. Returns the ack outcome and the header after clearing.
+async fn pulse(
+    session: &mut Session,
+    input_instance: u8,
+    plan: &SendPlan,
+    timing: PulseTiming,
+) -> Result<(AckOutcome, Header)> {
+    session
+        .set_attribute_single(
+            ASSEMBLY_CLASS,
+            OUTPUT_INSTANCE,
+            ASSEMBLY_DATA_ATTRIBUTE,
+            &plan.set,
+        )
+        .await?
+        .map_err(|status| anyhow!("camera refused the write, nothing changed: {status}"))?;
+
+    let waited = wait_for_ack(session, input_instance, plan.cmd, timing).await;
+    let cleared = session
+        .set_attribute_single(
+            ASSEMBLY_CLASS,
+            OUTPUT_INSTANCE,
+            ASSEMBLY_DATA_ATTRIBUTE,
+            &plan.clear,
+        )
+        .await;
+    let stuck = || {
+        format!(
+            "could not clear {} again, it may still be set in the camera",
+            plan.cmd.name()
+        )
+    };
+    cleared
+        .with_context(stuck)?
+        .map_err(|status| anyhow!("{}: {status}", stuck()))?;
+    let outcome = waited?;
+    let after = read_input_header(session, input_instance).await?;
+    Ok((outcome, after))
+}
+
+async fn wait_for_ack(
+    session: &mut Session,
+    input_instance: u8,
+    cmd: CameraCommand,
+    timing: PulseTiming,
+) -> Result<AckOutcome> {
+    if cmd.ack().is_none() {
+        tokio::time::sleep(timing.hold).await;
+        return Ok(AckOutcome::Held);
+    }
+    let started = Instant::now();
+    loop {
+        let header = read_input_header(session, input_instance).await?;
+        if cmd.acked(&header) {
+            return Ok(AckOutcome::Seen(started.elapsed()));
+        }
+        if started.elapsed() >= timing.ack_timeout {
+            return Ok(AckOutcome::TimedOut);
+        }
+        tokio::time::sleep(timing.poll).await;
+    }
+}
+
+async fn send(
+    session: &mut Session,
+    cam: &CameraDevice,
+    cmd: CameraCommand,
+    program: Option<u32>,
+    yes: bool,
+) -> Result<()> {
+    let plan = plan_send(session, cam.instance, cmd, program).await?;
+    match &plan.base_read_error {
+        None => println!(
+            "output assembly {OUTPUT_INSTANCE}: {} bytes read, other bits are kept",
+            plan.set.len()
+        ),
+        Some(status) => println!(
+            "output assembly {OUTPUT_INSTANCE}: read refused ({status}), writing {} zero bytes \
+             (the input assembly size) with only the command bit set",
+            plan.set.len()
+        ),
+    }
+    println!("before: {}", header_line(&plan.before));
+    if plan.already_set {
+        println!(
+            "note: {} is already set in the output assembly; it is cleared at the end",
+            cmd.name()
+        );
+    }
+    if let Some(ack) = cmd.ack()
+        && cmd.acked(&plan.before)
+    {
+        println!("note: {ack} already holds before the command, so the ack shows nothing");
+    }
+
+    let (byte, bit) = cmd.bit();
+    let mut action = format!("set byte {byte} bit {bit} ({})", cmd.name());
+    if let Some(program) = program {
+        action.push_str(&format!(" with program number {program} at byte 8"));
+    }
+    match cmd.ack() {
+        Some(ack) => action.push_str(&format!(
+            ", wait up to {:?} for {ack}",
+            PULSE_TIMING.ack_timeout
+        )),
+        None => action.push_str(&format!(", hold it {:?} (no ack bit)", PULSE_TIMING.hold)),
+    }
+    println!("{action}, then clear it. This acts on the running camera.");
+    if !yes && !confirm("Continue? [y/N] ")? {
+        println!("nothing written");
+        return Ok(());
+    }
+
+    let (outcome, after) = pulse(session, cam.instance, &plan, PULSE_TIMING).await?;
+    match outcome {
+        AckOutcome::Seen(t) => println!(
+            "{} after {} ms, bit cleared again",
+            cmd.ack().unwrap_or_default(),
+            t.as_millis()
+        ),
+        AckOutcome::TimedOut => println!(
+            "no {} within {:?}, bit cleared again",
+            cmd.ack().unwrap_or_default(),
+            PULSE_TIMING.ack_timeout
+        ),
+        AckOutcome::Held => println!("bit held and cleared again"),
+    }
+    let changes = header_changes(&plan.before, &after);
+    if changes.is_empty() {
+        println!("header unchanged");
+    } else {
+        println!("header changes: {}", changes.join("  "));
+    }
+    Ok(())
+}
+
+fn confirm(prompt: &str) -> Result<bool> {
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
 /// 16 bytes per line, each line prefixed with its decimal offset, which is how
@@ -896,6 +1372,162 @@ mod tests {
             dump,
             "    0  01 00 da 04 00 00 00 00 00 00 00 00 f9 27 00 00\n   16  92 27 00 00\n"
         );
+    }
+
+    #[test]
+    fn header_changes_lists_only_changed_fields() {
+        let before = parse_header(&fixture()).unwrap();
+        let mut after = before.clone();
+        after.trigger_ack = true;
+        after.total_count = 9;
+        assert_eq!(
+            header_changes(&before, &after),
+            ["total_count=9 (was 8)", "trigger_ack=true (was false)"]
+        );
+        assert!(header_changes(&before, &before).is_empty());
+        assert!(header_line(&before).contains("total_count=8"));
+    }
+
+    const FAST: PulseTiming = PulseTiming {
+        poll: Duration::from_millis(2),
+        ack_timeout: Duration::from_millis(100),
+        hold: Duration::from_millis(5),
+    };
+
+    /// Data of every Set_Attribute_Single the fake camera accepted.
+    type WriteLog = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    /// A fake VS camera: assembly 100 is the fixture, assembly 101 starts as
+    /// `output`. Writes to 101 are logged; while the Trigger bit is set and
+    /// `acks` is true, the camera shows Trigger Ack.
+    fn fake_camera(
+        output: Option<Vec<u8>>,
+        acks: bool,
+        refuse_writes: bool,
+    ) -> (impl FnMut(&[u8]) -> Reply + Send + 'static, WriteLog) {
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = writes.clone();
+        let mut input = fixture();
+        let mut output = output;
+        let device = move |req: &[u8]| {
+            let (service, instance, data) = (req[0], req[5], &req[8..]);
+            match (service, instance) {
+                (0x0E, 100) => Reply::Data(input.clone()),
+                (0x0E, 101) => match &output {
+                    Some(out) => Reply::Data(out.clone()),
+                    None => Reply::Status(0x05),
+                },
+                (0x10, 101) if refuse_writes => Reply::Status(0x0E),
+                (0x10, 101) => {
+                    log.lock().unwrap().push(data.to_vec());
+                    if acks {
+                        input[1] = data[0] & 1;
+                    }
+                    output = Some(data.to_vec());
+                    Reply::Data(vec![])
+                }
+                _ => Reply::Status(0x08),
+            }
+        };
+        (device, writes)
+    }
+
+    async fn session_for(device: impl FnMut(&[u8]) -> Reply + Send + 'static) -> Session {
+        let addr = test_server::spawn_device(device).await;
+        Session::connect("127.0.0.1", addr.port(), Duration::from_secs(2))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn trigger_pulse_sets_waits_for_ack_and_clears() {
+        // Trigger Disable (byte 1 bit 0) is set and must be kept.
+        let mut output = vec![0u8; 32];
+        output[1] = 0x01;
+        let (device, writes) = fake_camera(Some(output.clone()), true, false);
+        let mut s = session_for(device).await;
+
+        let plan = plan_send(&mut s, 100, CameraCommand::Trigger, None)
+            .await
+            .unwrap();
+        assert!(plan.base_read_error.is_none());
+        assert!(!plan.already_set);
+        let (outcome, after) = pulse(&mut s, 100, &plan, FAST).await.unwrap();
+        assert!(matches!(outcome, AckOutcome::Seen(_)));
+        assert!(!after.trigger_ack);
+
+        let writes = writes.lock().unwrap();
+        let mut set = output.clone();
+        set[0] = 0x01;
+        assert_eq!(*writes, [set, output]);
+    }
+
+    #[tokio::test]
+    async fn pulse_clears_the_bit_when_no_ack_comes() {
+        let (device, writes) = fake_camera(Some(vec![0; 32]), false, false);
+        let mut s = session_for(device).await;
+        let plan = plan_send(&mut s, 100, CameraCommand::Trigger, None)
+            .await
+            .unwrap();
+        let (outcome, _) = pulse(&mut s, 100, &plan, FAST).await.unwrap();
+        assert_eq!(outcome, AckOutcome::TimedOut);
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[1], vec![0; 32]);
+    }
+
+    #[tokio::test]
+    async fn refused_write_writes_nothing_else() {
+        let (device, writes) = fake_camera(Some(vec![0; 32]), true, true);
+        let mut s = session_for(device).await;
+        let plan = plan_send(&mut s, 100, CameraCommand::Trigger, None)
+            .await
+            .unwrap();
+        let err = pulse(&mut s, 100, &plan, FAST).await.unwrap_err();
+        assert!(format!("{err:#}").contains("nothing changed"), "{err:#}");
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn program_load_frame_and_unreadable_output_assembly() {
+        // Assembly 101 cannot be read: the frames start from zeros of the
+        // input assembly size.
+        let (device, _) = fake_camera(None, false, false);
+        let mut s = session_for(device).await;
+        let plan = plan_send(&mut s, 100, CameraCommand::ProgramLoad, Some(3))
+            .await
+            .unwrap();
+        assert_eq!(plan.base_read_error.as_ref().unwrap().general, 0x05);
+        assert_eq!(plan.set.len(), 496);
+        assert_eq!(plan.set[3], 0x10);
+        assert_eq!(plan.set[8..12], 3u32.to_le_bytes());
+        assert_eq!(plan.clear, vec![0; 496]);
+    }
+
+    #[tokio::test]
+    async fn plan_clears_a_bit_that_was_already_set() {
+        let mut output = vec![0u8; 32];
+        output[2] = 0x40; // Error0 Clear left set
+        let (device, _) = fake_camera(Some(output), false, false);
+        let mut s = session_for(device).await;
+        let plan = plan_send(&mut s, 100, CameraCommand::Error0Clear, None)
+            .await
+            .unwrap();
+        assert!(plan.already_set);
+        assert_eq!(plan.set[2], 0x40);
+        assert_eq!(plan.clear[2], 0x00);
+    }
+
+    #[tokio::test]
+    async fn reset_is_held_without_ack() {
+        let (device, writes) = fake_camera(Some(vec![0; 32]), false, false);
+        let mut s = session_for(device).await;
+        let plan = plan_send(&mut s, 100, CameraCommand::Reset, None)
+            .await
+            .unwrap();
+        let (outcome, _) = pulse(&mut s, 100, &plan, FAST).await.unwrap();
+        assert_eq!(outcome, AckOutcome::Held);
+        assert_eq!(writes.lock().unwrap()[0][1], 0x04);
     }
 
     /// Next MQTT publish from the test client, as (total_count, payload).

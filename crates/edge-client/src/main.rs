@@ -67,8 +67,9 @@ struct Cli {
 enum Command {
     /// Diagnose scale serial output (baud rate + encoding) before writing a parser.
     Scale(ScaleArgs),
-    /// Read a camera's input assembly once and print it with the payload the
-    /// agent would publish.
+    /// Diagnose a camera: read it once and print the payload the agent would
+    /// publish, find devices (--scan), follow the header (--watch) or pulse a
+    /// command bit (--send).
     Camera(CameraArgs),
 }
 
