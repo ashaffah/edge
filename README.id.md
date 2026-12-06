@@ -513,7 +513,8 @@ Device `camera` membaca input assembly kamera dengan Get_Attribute_Single
 unconnected (class `0x04`, `instance` di bawah, attribute 3), request yang sama
 dengan `generic_message` pycomm3 dengan `connected=False,
 unconnected_send=False, route_path=False`. Agent tidak membuka koneksi I/O
-(Forward Open) dan tidak pernah menulis ke kamera. Dites dengan Keyence
+(Forward Open) dan tidak pernah menulis ke kamera (hanya diagnosa
+`edge-client camera --send` yang menulis). Dites dengan Keyence
 VS-L160CX; layout header diambil dari file EDS VS series. Set kamera ke little
 endian. Lihat [`example-mapping-camera.json`](example-mapping-camera.json).
 
@@ -727,16 +728,57 @@ yang bisa diperbaiki dengan `byte_map` di mapping.
 
 Membaca input assembly kamera sekali, memakai entry kamera dari mapping, lalu
 mencetak session handle, hex dump dengan offset desimal, serta semua topic dan
-payload yang akan di-publish agent. Tidak ada yang di-publish.
+payload yang akan di-publish agent. Setelah itu mencoba membaca output assembly
+101, untuk melihat apakah kamera mengizinkan akses explicit ke assembly itu
+sebelum ada yang ditulis dengan `--send`. Tidak ada yang di-publish ke MQTT.
 
 ```bash
 edge-client camera                          # satu-satunya kamera di MQTT_MAPPING_PATH (atau ./mapping.json)
 edge-client camera --mapping mapping.json --device cam1
 edge-client camera --host 192.168.10.51     # ganti connection.host
+edge-client camera --scan                   # cari device EtherNet/IP, tanpa mapping
+edge-client camera --scan --host 192.168.10.255  # scan satu subnet, atau satu device lewat IP-nya
+edge-client camera --watch                  # cetak tiap perubahan header sampai Ctrl+C
+edge-client camera --send trigger           # pulse satu bit command (minta konfirmasi)
+edge-client camera --send program-load --program 3
 ```
 
 Pakai hex dump untuk mencari offset Byte Data Output sebelum menambahkannya ke
 `fields` atau `monitoring[]`.
+
+`--scan` mengirim ListIdentity lewat UDP 44818 dan menampilkan semua device yang
+membalas dalam 2 detik (IP, vendor, device type, product code, revisi, serial,
+nama). Kamera VS melapor vendor 367 dan product code 5012. Target default
+255.255.255.255 hanya sampai ke subnet satu network card; di PC dengan beberapa
+network card, isi alamat broadcast subnet-nya di `--host`.
+
+`--watch` membaca input assembly tiap `poll_interval_ms`, mencetak header lengkap
+sekali, lalu satu baris per perubahan (`trigger_ack=true (was false)`) dengan
+waktu sejak mulai.
+
+`--send` menulis output assembly 101 dengan Set_Attribute_Single. Isi yang
+sekarang dibaca dulu dan hanya bit command yang diubah, lalu menunggu ack di
+input assembly, lalu bit-nya di-clear lagi (juga kalau ack tidak datang dalam 5
+detik):
+
+| Command        | Bit output        | Menunggu                     |
+| -------------- | ----------------- | ---------------------------- |
+| `trigger`      | byte 0 bit 0      | `trigger_ack=true`           |
+| `reset`        | byte 1 bit 2      | tidak ada, ditahan 200 ms    |
+| `error0-clear` | byte 2 bit 6      | `error0=false`               |
+| `error1-clear` | byte 2 bit 7      | `error1=false`               |
+| `go-run`       | byte 2 bit 4      | `run=true`                   |
+| `go-setting`   | byte 2 bit 5      | `run=false`                  |
+| `program-load` | byte 3 bit 4      | `program_load_complete=true` |
+
+`program-load` juga menulis `--program` ke byte 8..11. Kalau output assembly
+tidak bisa dibaca, frame dimulai dari nol sebesar ukuran input assembly. Posisi
+bit diambil dari EDS VS series. Apakah kamera menerima tulis explicit ke
+assembly 101 belum dites di kamera asli, baru di device simulasi; device yang
+hanya menerima output dari koneksi I/O akan menolak tulis itu dan tidak ada yang
+berubah. `--send` berpengaruh ke kamera yang sedang jalan (trigger menjalankan
+inspeksi, `go-setting` menghentikan inspeksi), jadi minta konfirmasi kecuali
+diberi `--yes`.
 
 ## Cross-compilation
 

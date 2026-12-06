@@ -512,7 +512,8 @@ A `camera` device reads the camera's input assembly with an unconnected
 Get_Attribute_Single (class `0x04`, the `instance` below, attribute 3), the same
 request as pycomm3's `generic_message` with `connected=False,
 unconnected_send=False, route_path=False`. It does not open an I/O connection
-(Forward Open) and never writes to the camera. Tested with a Keyence VS-L160CX;
+(Forward Open) and never writes to the camera (only the diagnostic
+`edge-client camera --send` does). Tested with a Keyence VS-L160CX;
 the header layout is from the VS series EDS file. Set the camera to little
 endian. See [`example-mapping-camera.json`](example-mapping-camera.json).
 
@@ -726,16 +727,57 @@ with a `byte_map` in the mapping.
 
 Reads a camera's input assembly once, using the camera entry from the mapping,
 and prints the session handle, a hex dump with decimal offsets, and every topic
-and payload the agent would publish for it. Nothing is published.
+and payload the agent would publish for it. It then tries to read output
+assembly 101, which shows whether the camera allows explicit access to it
+before anything is written with `--send`. Nothing is published to MQTT.
 
 ```bash
 edge-client camera                          # the only camera in MQTT_MAPPING_PATH (or ./mapping.json)
 edge-client camera --mapping mapping.json --device cam1
 edge-client camera --host 192.168.10.51     # override connection.host
+edge-client camera --scan                   # find EtherNet/IP devices, no mapping needed
+edge-client camera --scan --host 192.168.10.255  # scan one subnet, or one device by its IP
+edge-client camera --watch                  # print each header change until Ctrl+C
+edge-client camera --send trigger           # pulse a command bit (asks for confirmation)
+edge-client camera --send program-load --program 3
 ```
 
 Use the hex dump to find the offset of a Byte Data Output before adding it to
 `fields` or `monitoring[]`.
+
+`--scan` sends ListIdentity over UDP 44818 and lists every device that answers
+within 2 seconds (IP, vendor, device type, product code, revision, serial,
+name). A VS camera reports vendor 367 and product code 5012. The default target
+255.255.255.255 only reaches the subnet of one network card; on a PC with
+several, give the subnet broadcast address with `--host`.
+
+`--watch` reads the input assembly every `poll_interval_ms` and prints the full
+header once, then one line per change (`trigger_ack=true (was false)`), with the
+time since start.
+
+`--send` writes output assembly 101 with Set_Attribute_Single. It reads the
+current contents first and changes only the command bit, waits for the
+acknowledge in the input assembly, then clears the bit again (also when no
+acknowledge comes within 5 seconds):
+
+| Command        | Output bit        | Waits for                    |
+| -------------- | ----------------- | ---------------------------- |
+| `trigger`      | byte 0 bit 0      | `trigger_ack=true`           |
+| `reset`        | byte 1 bit 2      | nothing, held 200 ms         |
+| `error0-clear` | byte 2 bit 6      | `error0=false`               |
+| `error1-clear` | byte 2 bit 7      | `error1=false`               |
+| `go-run`       | byte 2 bit 4      | `run=true`                   |
+| `go-setting`   | byte 2 bit 5      | `run=false`                  |
+| `program-load` | byte 3 bit 4      | `program_load_complete=true` |
+
+`program-load` also writes `--program` to bytes 8..11. If the output assembly
+cannot be read, the frames start from zeros of the input assembly size. Bit
+positions are from the VS series EDS. Whether a camera accepts explicit writes
+to assembly 101 has not been tested on a real camera, only against a simulated
+device; a device that only takes its outputs from an I/O connection refuses the
+write and nothing changes. `--send` acts on the running camera (a trigger runs
+an inspection, `go-setting` stops inspecting), so it asks for confirmation
+unless `--yes` is given.
 
 ## Cross-compilation
 

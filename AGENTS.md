@@ -32,9 +32,10 @@ A Cargo workspace (edition 2024, MSRV 1.99) with three crates:
   them to `state/` topics.
 - `src/weigher.rs` - Weigher serial ASCII reading and parsing.
 - `src/eip.rs` - Minimal EtherNet/IP explicit messaging client
-  (RegisterSession, unconnected Get_Attribute_Single).
+  (RegisterSession, unconnected Get/Set_Attribute_Single, ListIdentity).
 - `src/camera.rs` - Keyence VS camera polling: decodes the input assembly and
-  publishes one JSON object per inspection; also the `camera` subcommand.
+  publishes one JSON object per inspection; also the `camera` subcommand
+  (read once, `--scan`, `--watch`, `--send`).
 - `src/scale.rs` - `scale` subcommand that prints raw scale serial output.
 
 ### Source Layout (`crates/shared/`)
