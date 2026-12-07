@@ -108,6 +108,10 @@ pub struct Param {
     /// topic once per inspection.
     #[serde(default)]
     pub camera: Option<CameraBinding>,
+    /// Only for `control[]` / `set[]` of a `device_type: "camera"`: the command
+    /// edge-client sends to the camera for a message on the param's topic.
+    #[serde(default)]
+    pub camera_command: Option<CameraCommandKind>,
 }
 
 /// Topic where edge-client publishes the readback value of a `set[]` /
@@ -1304,6 +1308,18 @@ pub struct CameraBinding {
     /// Bit number in the byte, 0 to 7.
     #[serde(default)]
     pub bit: Option<u8>,
+}
+
+/// A camera command that can be sent over MQTT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraCommandKind {
+    /// `control[]`, boolean: `1` runs one inspection.
+    Trigger,
+    /// `control[]`, boolean: `1` is Run Mode, `0` is Setup Mode.
+    Run,
+    /// `set[]`, integer: load this program number.
+    Program,
 }
 
 /// A value read from the camera's input assembly and added to the payload

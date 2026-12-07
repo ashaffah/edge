@@ -20,7 +20,8 @@
 //! - Read weigher serial ASCII, parse via regex, publish each key to MQTT.
 //!   Optional: publish combined JSON to `raw_topic` if configured.
 //! - Poll Keyence VS cameras over EtherNet/IP and publish one JSON object per
-//!   inspection (when the camera's Total Count changes).
+//!   inspection (when the camera's Total Count changes). Run the camera
+//!   commands received from MQTT.
 //! - Run until `Ctrl+C`.
 //!
 //! End-to-end smoke test (requires an MQTT broker):
@@ -105,6 +106,7 @@ async fn main() -> Result<()> {
     let settings = Settings::from_env().context("load edge-client settings")?;
     let cameras =
         camera::build(&settings.base_topic, &settings.mapping.devices).context("camera config")?;
+    let (camera_inbox, camera_commands) = camera::command_channel(&cameras);
 
     // Count total params across all devices
     let total_params = settings
@@ -234,6 +236,7 @@ async fn main() -> Result<()> {
         let control_client = client.clone();
         let weigher_client = client.clone();
         let camera_client = client.clone();
+        let camera_command_client = client.clone();
 
         let (inbox_tx, inbox_rx) = mpsc::channel(64);
         let (connack_tx, connack_rx) = mpsc::channel(1);
@@ -279,7 +282,7 @@ async fn main() -> Result<()> {
         }
 
         tokio::select! {
-            _ = mqtt::drive_eventloop(eventloop, Some(inbox_tx), Some(connack_tx), Some(weigher_cmd_tx)) => {
+            _ = mqtt::drive_eventloop(eventloop, Some(inbox_tx), Some(connack_tx), Some(weigher_cmd_tx), camera_inbox) => {
                 info!("MQTT event loop exited (unexpected)");
             }
             _ = heartbeat::run(heartbeat_client, heartbeat_topics, qos) => {
@@ -306,6 +309,9 @@ async fn main() -> Result<()> {
             _ = camera::run(camera_client, cameras, qos) => {
                 info!("camera publisher exited (unexpected)");
             }
+            _ = camera_commands.run(camera_command_client, settings.control_gate.clone(), qos) => {
+                info!("camera command task exited (unexpected)");
+            }
             result = signal::ctrl_c() => {
                 result.context("install ctrl-c handler")?;
                 info!("ctrl-c received, shutting down.");
@@ -325,6 +331,7 @@ async fn main() -> Result<()> {
         let resource_client = client.clone();
         let weigher_client = client.clone();
         let camera_client = client.clone();
+        let camera_command_client = client.clone();
 
         let weigher_entries = settings.mapping.devices.clone();
         let base_topic_str = settings.base_topic.clone();
@@ -334,7 +341,7 @@ async fn main() -> Result<()> {
 
         // Weigher-only doesn't need inbox/connack: there's no control subscriber.
         tokio::select! {
-            _ = mqtt::drive_eventloop(eventloop, None, None, Some(weigher_cmd_tx)) => {
+            _ = mqtt::drive_eventloop(eventloop, None, None, Some(weigher_cmd_tx), camera_inbox) => {
                 info!("MQTT event loop exited (unexpected)");
             }
             _ = heartbeat::run(heartbeat_client, heartbeat_topics, qos) => {
@@ -348,6 +355,9 @@ async fn main() -> Result<()> {
             }
             _ = camera::run(camera_client, cameras, qos) => {
                 info!("camera publisher exited (unexpected)");
+            }
+            _ = camera_commands.run(camera_command_client, settings.control_gate.clone(), qos) => {
+                info!("camera command task exited (unexpected)");
             }
             result = signal::ctrl_c() => {
                 result.context("install ctrl-c handler")?;

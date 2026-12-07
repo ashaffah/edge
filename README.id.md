@@ -513,8 +513,8 @@ Device `camera` membaca input assembly kamera dengan Get_Attribute_Single
 unconnected (class `0x04`, `instance` di bawah, attribute 3), request yang sama
 dengan `generic_message` pycomm3 dengan `connected=False,
 unconnected_send=False, route_path=False`. Agent tidak membuka koneksi I/O
-(Forward Open) dan tidak pernah menulis ke kamera (hanya diagnosa
-`edge-client camera --send` yang menulis). Dites dengan Keyence
+(Forward Open). Agent hanya menulis ke kamera untuk
+[command dari MQTT](#command-kamera). Dites dengan Keyence
 VS-L160CX; layout header diambil dari file EDS VS series. Set kamera ke little
 endian. Lihat [`example-mapping-camera.json`](example-mapping-camera.json).
 
@@ -601,6 +601,55 @@ tidak pernah datang.
 Pakai `edge-client camera` untuk mengecek kamera baru sebelum menjalankan agent,
 lihat [Diagnosa kamera](#diagnosa-kamera-camera).
 
+#### Command kamera
+
+Kamera menerima command dari MQTT untuk entry `control[]` dan `set[]` yang punya
+`camera_command`. Tanpa entry seperti itu, kamera tidak menerima command.
+
+```jsonc
+"control": [
+  { "key": "control_trigger", "label": "Trigger", "topic": "control/trigger",
+    "type": "boolean", "camera_command": "trigger" },  // 1 = jalankan satu inspeksi
+  { "key": "control_run", "label": "Run Mode", "topic": "control/run",
+    "type": "boolean", "camera_command": "run" }       // 1 = Run Mode, 0 = Setup Mode
+],
+"set": [
+  { "key": "set_program", "label": "Program Number", "topic": "set/program",
+    "type": "integer", "camera_command": "program" }   // nomor program yang di-load
+]
+```
+
+Semuanya lewat [control gate](#control-gate), termasuk `set/program`, karena ganti
+program juga mengembalikan Total Count ke 0. Pesan retained diabaikan. Command
+dijalankan satu per satu; yang menunggu lebih dari 5 detik di belakang command lain
+tidak dijalankan. Kamera dengan command butuh location/name yang tidak dipakai
+device lain di mapping.
+
+Hasil tiap command di-publish ke `.../command/result`. Contoh ini dari unit test
+dengan kamera simulasi:
+
+```json
+{"key":"control_trigger","value":"1","status":"done","run":true,"program":2,"total_count":9}
+```
+
+- `done`: kamera membalas ack, dan Total Count berubah (`trigger`) atau nomor program
+  sesuai (`program`). Juga kalau kamera sudah di mode atau program yang diminta;
+  dalam hal itu tidak ada yang ditulis.
+- `not_done`: tidak ada ack dalam 5 detik, atau ada ack tapi tidak dijalankan. Di
+  Setup Mode, `trigger` dan `program` tidak ditulis sama sekali.
+- `denied`: ditolak control gate.
+- `error`: payload tidak valid, menunggu terlalu lama, atau kamera tidak bisa
+  dihubungi, dibaca atau ditulis.
+
+`detail` berisi alasannya kalau ada. `run`, `program` dan `total_count` tidak ada
+kalau kamera tidak sempat dibaca. Nilai `monitoring[]` tetap hanya di-publish per
+inspeksi, jadi setelah `run` atau `program` kondisi baru muncul lebih dulu di hasil ini.
+
+Waktu kirim MQTT tidak tetap, jadi jangan pakai `control/trigger` untuk mengatur
+waktu inspeksi produk yang bergerak. Command dari MQTT baru dites dengan kamera
+simulasi; bit trigger, run dan program load yang sama sudah terbukti di VS-L160CX
+lewat `camera --send`. Pindah ke Setup Mode (`run` = `0`) belum dicoba di kamera.
+
 ### Aturan bridge
 
 **Belum diimplementasikan.** Aturan `bridge[]` sudah di-parse dan formatnya
@@ -632,6 +681,7 @@ Semua topic diawali `{base_topic}/{location}/{name}` (machine id):
 | `.../set/{key}`     | subscribe | String numerik, write setpoint                  |
 | `.../cmd/{key}`     | subscribe | Payload apa pun, kirim `serial_cmd` weigher     |
 | `.../{camera.topic}` | publish  | Objek JSON, satu per inspeksi kamera, lihat [Kamera](#kamera-ethernetip) |
+| `.../command/result` | publish  | Objek JSON, hasil tiap command kamera, lihat [Command kamera](#command-kamera) |
 | `.../state/{topic}` | publish   | Readback entry `set`/`control`, lihat [Readback](#readback) |
 
 Last-Will-Testament broker mem-publish `{"status":"disconnected"}` (retained) ke
@@ -650,7 +700,8 @@ milik agent.
 Write dengan `modbus.kind` `write_single_coil` atau `write_single_register`
 (FC5/FC6, aktuator di `control[]`) diotorisasi oleh hash Valkey/Redis sebelum
 tiap write. Write `write_multiple_registers` (FC16, setpoint di `set[]`) dan
-command weigher `cmd/{key}` tidak dicek.
+command weigher `cmd/{key}` tidak dicek. Semua [command kamera](#command-kamera)
+dicek, termasuk `set[]`.
 
 Write di-grant hanya jika flag global dan flag per-mesin sama-sama `"1"`:
 

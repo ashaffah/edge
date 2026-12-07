@@ -512,8 +512,8 @@ A `camera` device reads the camera's input assembly with an unconnected
 Get_Attribute_Single (class `0x04`, the `instance` below, attribute 3), the same
 request as pycomm3's `generic_message` with `connected=False,
 unconnected_send=False, route_path=False`. It does not open an I/O connection
-(Forward Open) and never writes to the camera (only the diagnostic
-`edge-client camera --send` does). Tested with a Keyence VS-L160CX;
+(Forward Open). It writes to the camera only for
+[commands from MQTT](#camera-commands). Tested with a Keyence VS-L160CX;
 the header layout is from the VS series EDS file. Set the camera to little
 endian. See [`example-mapping-camera.json`](example-mapping-camera.json).
 
@@ -599,6 +599,55 @@ never comes.
 Use `edge-client camera` to check a new camera before running the agent, see
 [Diagnosing a camera](#diagnosing-a-camera-camera).
 
+#### Camera commands
+
+A camera takes commands from MQTT for `control[]` and `set[]` entries with a
+`camera_command`. Without such entries it takes none.
+
+```jsonc
+"control": [
+  { "key": "control_trigger", "label": "Trigger", "topic": "control/trigger",
+    "type": "boolean", "camera_command": "trigger" },  // 1 = run one inspection
+  { "key": "control_run", "label": "Run Mode", "topic": "control/run",
+    "type": "boolean", "camera_command": "run" }       // 1 = Run Mode, 0 = Setup Mode
+],
+"set": [
+  { "key": "set_program", "label": "Program Number", "topic": "set/program",
+    "type": "integer", "camera_command": "program" }   // program number to load
+]
+```
+
+All of them go through the [control gate](#control-gate), `set/program` included,
+because loading a program also clears Total Count. Retained messages are ignored.
+Commands run one at a time; one that waited more than 5 seconds behind others is
+not run. A camera with commands needs a location/name that no other device in the
+mapping uses.
+
+The outcome of each command is published to `.../command/result`. This example is
+from a unit test with a simulated camera:
+
+```json
+{"key":"control_trigger","value":"1","status":"done","run":true,"program":2,"total_count":9}
+```
+
+- `done`: the camera acknowledged the command, and Total Count changed (`trigger`)
+  or the program number matches (`program`). Also when the camera already was in
+  the requested mode or program; then nothing is written.
+- `not_done`: no acknowledge within 5 seconds, or acknowledged but not carried out.
+  In Setup Mode `trigger` and `program` are not written at all.
+- `denied`: refused by the control gate.
+- `error`: invalid payload, waited too long, or the camera could not be reached,
+  read or written.
+
+`detail` gives the reason when there is one. `run`, `program` and `total_count` are
+missing when the camera was not read. `monitoring[]` values are still published only
+per inspection, so after `run` or `program` the new state is in the result first.
+
+MQTT delivery time varies, so do not use `control/trigger` to time inspections of
+moving products. Commands from MQTT have been tested with a simulated camera only;
+the same trigger, run and program load bits were confirmed on a VS-L160CX with
+`camera --send`. Switching to Setup Mode (`run` = `0`) has not been tried on a camera.
+
 ### Bridge rules
 
 **Not implemented yet.** `bridge[]` rules are parsed and their format is fixed,
@@ -630,6 +679,7 @@ All topics are prefixed `{base_topic}/{location}/{name}` (the machine id):
 | `.../set/{key}`     | subscribe | Numeric string, setpoint write                  |
 | `.../cmd/{key}`     | subscribe | Any payload, sends the weigher `serial_cmd`     |
 | `.../{camera.topic}` | publish  | JSON object, one per camera inspection, see [Camera](#camera-ethernetip) |
+| `.../command/result` | publish  | JSON object, outcome of each camera command, see [Camera commands](#camera-commands) |
 | `.../state/{topic}` | publish   | Readback of `set`/`control` entries, see [Readback](#readback) |
 
 The broker Last-Will-Testament publishes `{"status":"disconnected"}` (retained)
@@ -648,7 +698,8 @@ middleware can publish to the agent's `control/#` and `set/#` topics.
 Writes with `modbus.kind` `write_single_coil` or `write_single_register`
 (FC5/FC6, the `control[]` actuators) are authorized by a Valkey/Redis hash
 before each write. `write_multiple_registers` writes (FC16, the `set[]`
-setpoints) and weigher `cmd/{key}` commands are not checked.
+setpoints) and weigher `cmd/{key}` commands are not checked. All
+[camera commands](#camera-commands) are checked, `set[]` included.
 
 A write is granted only if both the global flag and the per-machine flag are
 `"1"`:

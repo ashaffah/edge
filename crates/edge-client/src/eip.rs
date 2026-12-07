@@ -413,7 +413,7 @@ pub(crate) mod test_server {
         addr
     }
 
-    /// Accept one connection and answer each SendRRData with `device`, which
+    /// Accept connections one after another and answer each SendRRData with `device`, which
     /// gets the CIP request (service, path, then any request data).
     pub(crate) async fn spawn_device(
         mut device: impl FnMut(&[u8]) -> Reply + Send + 'static,
@@ -421,7 +421,7 @@ pub(crate) mod test_server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
+            while let Ok((mut stream, _)) = listener.accept().await {
                 serve(&mut stream, handle_for(0), |req| Some(device(req))).await;
             }
         });
