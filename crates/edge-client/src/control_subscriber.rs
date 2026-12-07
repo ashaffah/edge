@@ -135,7 +135,7 @@ impl ControlSubscriberConfig {
         let mut primary_plc_registered = false;
         for device in &settings.mapping.devices {
             use crate::shared::DeviceType;
-            if device.device_type == DeviceType::Weigher {
+            if !device.device_type.uses_modbus() {
                 continue;
             }
             if device.device_type == DeviceType::Master && !primary_plc_registered {
@@ -188,6 +188,10 @@ fn build_subscribe_patterns(base: &str, machine: &str, mapping: &DeviceMapping) 
         use crate::shared::DeviceType;
         if device.device_type == DeviceType::Master && !primary_plc_skipped {
             primary_plc_skipped = true;
+            continue;
+        }
+        // A camera takes no control/set commands.
+        if device.device_type == DeviceType::Camera {
             continue;
         }
         patterns.push(format!(

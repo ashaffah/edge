@@ -1,8 +1,9 @@
 # edge
 
 Rust edge agent for industrial IoT gateways. It polls Modbus (TCP / RTU) from
-PLCs and reads serial-ASCII weighing scales, then publishes each parameter to
-MQTT, one topic per value. Everything about a machine (IDs, connections,
+PLCs, reads serial-ASCII weighing scales and polls Keyence VS vision cameras over
+EtherNet/IP, then publishes to MQTT: one topic per value, and one JSON object per
+camera inspection. Everything about a machine (IDs, connections,
 registers, poll interval) lives in a single JSON mapping file, so a new machine
 does not need a rebuild.
 
@@ -31,11 +32,13 @@ agent works without it.
   - [Byte order](#byte-order)
   - [Weigher parser & commands](#weigher-parser--commands)
   - [Scale notes](#scale-notes)
+  - [Camera (EtherNet/IP)](#camera-ethernetip)
   - [Bridge rules](#bridge-rules)
 - [MQTT topic layout](#mqtt-topic-layout)
 - [Control gate](#control-gate)
 - [Checking raw registers (`mbpoll`)](#checking-raw-registers-mbpoll)
 - [Diagnosing a scale (`scale`)](#diagnosing-a-scale-scale)
+- [Diagnosing a camera (`camera`)](#diagnosing-a-camera-camera)
 - [Cross-compilation](#cross-compilation)
 - [License](#license)
 
@@ -47,17 +50,19 @@ A Cargo workspace with three crates:
   weigher reading, MQTT publishing, control gate, heartbeat and resource
   reporting. [`src/scale.rs`](crates/edge-client/src/scale.rs) is the
   `edge-client scale` subcommand, which prints raw scale serial output.
+  [`src/camera.rs`](crates/edge-client/src/camera.rs) polls cameras through the
+  EtherNet/IP client in [`src/eip.rs`](crates/edge-client/src/eip.rs).
 - [`crates/shared/`](crates/shared/) (`edge-shared`): mapping and Modbus domain
   types (JSON mapping schema, register semantics), used by both binaries.
 - [`crates/middleware/`](crates/middleware/) (`iot-middleware`): the server-side
   bridge to ScyllaDB. See its [README](crates/middleware/README.md).
 
 One `edge-client` instance runs one machine. That machine can have a primary PLC
-plus additional Modbus slaves and weighers on the same board. The agent stores
+plus additional Modbus slaves, weighers and cameras on the same board. The agent stores
 nothing locally: everything is published to MQTT and consumed elsewhere.
 
 Internally the agent spawns concurrent tasks via `tokio::select!`: the MQTT
-event-loop driver, the heartbeat/resource/telemetry/PLC-status/weigher
+event-loop driver, the heartbeat/resource/telemetry/PLC-status/weigher/camera
 publishers, and the control subscriber. Modbus RTU access is serialized through
 a per-port actor task so a single physical serial port is opened exactly once.
 
@@ -156,6 +161,8 @@ routing and bridge references), a `location`, a `name`, and a `connection`.
 - `master`: primary PLC. Sets the machine id and the main Modbus transport.
 - `slave`: additional Modbus device (RS-485 chiller, sensor panel, second PLC).
 - `weigher`: serial-ASCII weighing scale, no Modbus.
+- `camera`: Keyence VS series vision camera over EtherNet/IP, no Modbus. See
+  [Camera (EtherNet/IP)](#camera-ethernetip).
 
 Connection types (`connection.type`):
 
@@ -170,6 +177,9 @@ Connection types (`connection.type`):
 // Serial ASCII (weigher scales)
 { "type": "serial_ascii", "path": "COM9",
   "baud": 9600, "parity": "none", "stop_bits": 1, "data_bits": 7 }
+
+// EtherNet/IP explicit messaging (cameras), port defaults to 44818
+{ "type": "ethernet_ip", "host": "192.168.10.50" }
 ```
 
 Multiple slaves on the same RS-485 bus (same `path`) share one actor task and are
@@ -496,6 +506,99 @@ differ per brand, so do not copy one to another scale without checking.
 ]
 ```
 
+### Camera (EtherNet/IP)
+
+A `camera` device reads the camera's input assembly with an unconnected
+Get_Attribute_Single (class `0x04`, the `instance` below, attribute 3), the same
+request as pycomm3's `generic_message` with `connected=False,
+unconnected_send=False, route_path=False`. It does not open an I/O connection
+(Forward Open) and never writes to the camera (only the diagnostic
+`edge-client camera --send` does). Tested with a Keyence VS-L160CX;
+the header layout is from the VS series EDS file. Set the camera to little
+endian. See [`example-mapping-camera.json`](example-mapping-camera.json).
+
+```jsonc
+{
+  "device_type": "camera",
+  "device_id": "cam1",
+  "location": "area2",
+  "name": "vision_1",
+  "connection": { "type": "ethernet_ip", "host": "192.168.10.50" },
+  "camera": {
+    "instance": 100,           // input assembly (camera to edge)
+    "poll_interval_ms": 100,   // optional, default 100
+    "topic": "result",         // optional, JSON payload to {base}/{location}/{name}/result
+    "fields": [                // optional, extra values in the JSON payload
+      { "key": "tool0_output",     "offset": 56, "type": "i32" },
+      { "key": "capture_judgment", "offset": 60, "type": "i32" }
+    ]
+  },
+  "monitoring": [              // optional, one plain value per topic
+    { "key": "total_count", "label": "Total Count", "topic": "total/count",
+      "type": "integer", "camera": { "offset": 24, "format": "u32" } },
+    { "key": "fail", "label": "Fail", "topic": "judge/fail",
+      "type": "boolean", "camera": { "offset": 2, "bit": 1 } }
+  ]
+}
+```
+
+A camera publishes in one or both of two ways:
+
+- `monitoring[]` entries, like a PLC: each value goes to its own topic as a plain
+  string formatted like Modbus telemetry (`"8"`, `"true"`), so iot-middleware can
+  store every value with a matching monitoring entry. Each entry needs a `camera`
+  binding: `offset` plus either `format` (`i32` or `u32`, 4 bytes little endian,
+  with `"type": "integer"`) or `bit` (0 to 7). A `bit` with `"type": "boolean"`
+  publishes `true`/`false`; with `"type": "integer"` it publishes `1`/`0`. Use
+  `integer` for bits that iot-middleware should store, because it stores only
+  numeric monitoring values.
+- `camera.topic`: one JSON object with the whole header and `camera.fields`.
+
+At least one of them must be set. Every poll reads the whole assembly, and all
+messages are published only when Total Count changes, so there is one set of
+messages per inspection. The values are decoded before anything is sent: if one
+offset is past the end of the assembly, nothing of that inspection is published.
+The first read after the agent starts always publishes. If Total Count went up by more than one between
+two polls, a warning logs how many results were missed. If it dropped to 0, which
+the camera does when a program is loaded, the reset is logged and nothing is
+published until the next inspection. After a lost TCP
+connection the agent reconnects and registers a new session; the last Total
+Count is kept, so the reconnect does not publish the same result again.
+
+The JSON payload always holds the header of the assembly (the same offsets work
+in `monitoring[]` bindings):
+
+- From bytes 0 to 3: `trigger_ready`, `trigger_ack`, `pass`, `fail`, `result_ready`,
+  `run`, `error0`, `error1`, `cmd_complete`, `cmd_error`, `cmd_ready`,
+  `program_load_complete` (booleans).
+- From bytes 8 to 27: `tool_judge`, `error0_code`, `error1_code`, `program`,
+  `total_count` (u32).
+
+`fields` adds 4-byte little-endian values (`i32` or `u32`) under their `key`.
+In both `fields` and `monitoring[]`, `offset` counts from the start of the assembly, which is the byte address VS
+Creator shows for a Byte Data Output (the result data region starts at byte 28).
+A key that is already a header key is rejected at startup. If the assembly is too
+short for a field (the camera's Input Size can be set from 2 to 1436 bytes,
+default 496), nothing is published and a warning is logged.
+
+JSON payload built from the unit-test fixture (header bytes read from a VS-L160CX,
+byte 56 = 1). Keys come out sorted:
+
+```json
+{"capture_judgment":0,"cmd_complete":false,"cmd_error":false,"cmd_ready":true,
+ "error0":true,"error0_code":10233,"error1":true,"error1_code":10130,"fail":true,
+ "pass":false,"program":2,"program_load_complete":false,"result_ready":true,
+ "run":true,"tool0_output":1,"tool_judge":0,"total_count":8,"trigger_ack":false,
+ "trigger_ready":true}
+```
+
+**Leave "Result Handshake Enable" off on the camera.** The agent never sends
+Result Ack, so with the handshake on the camera would wait for an ack that
+never comes.
+
+Use `edge-client camera` to check a new camera before running the agent, see
+[Diagnosing a camera](#diagnosing-a-camera-camera).
+
 ### Bridge rules
 
 **Not implemented yet.** `bridge[]` rules are parsed and their format is fixed,
@@ -526,6 +629,7 @@ All topics are prefixed `{base_topic}/{location}/{name}` (the machine id):
 | `.../control/{key}` | subscribe | `"1"`/`"0"`/`"true"`/`"false"`, actuator write  |
 | `.../set/{key}`     | subscribe | Numeric string, setpoint write                  |
 | `.../cmd/{key}`     | subscribe | Any payload, sends the weigher `serial_cmd`     |
+| `.../{camera.topic}` | publish  | JSON object, one per camera inspection, see [Camera](#camera-ethernetip) |
 | `.../state/{topic}` | publish   | Readback of `set`/`control` entries, see [Readback](#readback) |
 
 The broker Last-Will-Testament publishes `{"status":"disconnected"}` (retained)
@@ -619,6 +723,70 @@ edge-client scale --list                   # list serial ports and exit
 Each line prints `HEX | printable-ASCII`. Readable text means the baud is right;
 dots (`.`) where digits should be usually mean a non-ASCII encoding you can fix
 with a `byte_map` in the mapping.
+
+## Diagnosing a camera (`camera`)
+
+Reads a camera's input assembly once, using the camera entry from the mapping,
+and prints the session handle, a hex dump with decimal offsets, and every topic
+and payload the agent would publish for it. It then tries to read output
+assembly 101, which shows whether the camera allows explicit access to it
+before anything is written with `--send`. Nothing is published to MQTT.
+
+```bash
+edge-client camera                          # the only camera in MQTT_MAPPING_PATH (or ./mapping.json)
+edge-client camera --mapping mapping.json --device cam1
+edge-client camera --host 192.168.10.51     # override connection.host
+edge-client camera --scan                   # find EtherNet/IP devices, no mapping needed
+edge-client camera --scan --host 192.168.10.255  # scan one subnet, or one device by its IP
+edge-client camera --watch                  # print each header change until Ctrl+C
+edge-client camera --send trigger           # pulse a command bit (asks for confirmation)
+edge-client camera --send program-load --program 3
+```
+
+Use the hex dump to find the offset of a Byte Data Output before adding it to
+`fields` or `monitoring[]`.
+
+`--scan` sends ListIdentity over UDP 44818 and lists every device that answers
+within 2 seconds (IP, vendor, device type, product code, revision, serial,
+name). A VS camera reports vendor 367 and product code 5012. The default target
+255.255.255.255 only reaches the subnet of one network card; on a PC with
+several, give the subnet broadcast address with `--host`.
+
+`--watch` reads the input assembly every `poll_interval_ms` and prints the full
+header once, then one line per change (`trigger_ack=true (was false)`), with the
+time since start.
+
+`--send` writes output assembly 101 with Set_Attribute_Single. It reads the
+current contents first and changes only the command bit, waits for the
+acknowledge in the input assembly, then clears the bit again (also when no
+acknowledge comes within 5 seconds):
+
+| Command        | Output bit        | Waits for                    |
+| -------------- | ----------------- | ---------------------------- |
+| `trigger`      | byte 0 bit 0      | `trigger_ack=true`           |
+| `reset`        | byte 1 bit 2      | nothing, held 200 ms         |
+| `error0-clear` | byte 2 bit 6      | `error0=false`               |
+| `error1-clear` | byte 2 bit 7      | `error1=false`               |
+| `go-run`       | byte 2 bit 4      | `run=true`                   |
+| `go-setting`   | byte 2 bit 5      | `run=false`                  |
+| `program-load` | byte 3 bit 4      | `program_load_complete=true` |
+
+`program-load` also writes `--program` to bytes 8..11. If the output assembly
+cannot be read, the frames start from zeros of the input assembly size. If the
+camera refuses the write, the CIP status is printed and nothing changes.
+
+An acknowledge does not mean the command was carried out. In Setup Mode
+(`run=false`) a VS-L160CX acknowledges `trigger` and `program-load` but does not
+count an inspection or change the program. `--send` warns about this, and after
+the pulse it waits up to 2 seconds for `total_count` to change or `program` to
+match, and prints `NOT done` if it does not. Send `go-run` first.
+
+Bit positions are from the VS series EDS. On a VS-L160CX, `trigger`, `go-run` and
+`program-load` were confirmed to work; `reset` was accepted without a visible
+header change; `error0-clear`, `error1-clear` and `go-setting` have not been
+tried. `--send` acts on the running camera (a trigger runs an inspection,
+`program-load` also clears Total Count), so it asks for confirmation unless
+`--yes` is given.
 
 ## Cross-compilation
 

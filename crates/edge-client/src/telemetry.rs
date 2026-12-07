@@ -117,8 +117,8 @@ impl TelemetryConfig {
         let mut primary_plc_skipped = false;
         for device in &settings.mapping.devices {
             use crate::shared::DeviceType;
-            if device.device_type == DeviceType::Weigher {
-                continue; // weigher doesn't use Modbus, handled by weigher::run
+            if !device.device_type.uses_modbus() {
+                continue; // weigher/camera don't use Modbus, handled by weigher::run/camera::run
             }
             if device.device_type == DeviceType::Master && !primary_plc_skipped {
                 primary_plc_skipped = true;

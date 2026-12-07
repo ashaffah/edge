@@ -1,0 +1,64 @@
+{
+  "_notes": [
+    "Scenario: one Keyence VS series camera read over EtherNet/IP, no Modbus.",
+    "machine_id is derived from the camera: {location}/{name} = area2/vision_1.",
+    "Each inspection (Total Count change) publishes every monitoring value to its own topic,",
+    "  e.g. acme/site/area2/vision_1/total/count = \"8\", and one JSON object to acme/site/area2/vision_1/result.",
+    "monitoring[].camera: offset plus format (i32/u32, type integer) or bit (0-7, type boolean).",
+    "camera.fields: extra values in the JSON payload. offset = the byte address shown in VS Creator.",
+    "Check the camera first with: edge-client camera --mapping example-mapping-camera.json"
+  ],
+  "base_topic": "acme/site",
+  "devices": [
+    {
+      "device_type": "camera",
+      "device_id": "cam1",
+      "location": "area2",
+      "name": "vision_1",
+      "connection": {
+        "type": "ethernet_ip",
+        "host": "192.168.10.50",
+        "port": 44818
+      },
+      "camera": {
+        "instance": 100,
+        "poll_interval_ms": 100,
+        "topic": "result",
+        "fields": [
+          { "key": "tool0_output", "offset": 56, "type": "i32" },
+          { "key": "capture_judgment", "offset": 60, "type": "i32" }
+        ]
+      },
+      "monitoring": [
+        {
+          "key": "total_count",
+          "label": "Total Count",
+          "topic": "total/count",
+          "type": "integer",
+          "camera": { "offset": 24, "format": "u32" }
+        },
+        {
+          "key": "pass",
+          "label": "Pass",
+          "topic": "judge/pass",
+          "type": "boolean",
+          "camera": { "offset": 2, "bit": 0 }
+        },
+        {
+          "key": "fail",
+          "label": "Fail",
+          "topic": "judge/fail",
+          "type": "boolean",
+          "camera": { "offset": 2, "bit": 1 }
+        },
+        {
+          "key": "tool0_output",
+          "label": "Tool 0 Output",
+          "topic": "tool0/output",
+          "type": "integer",
+          "camera": { "offset": 56, "format": "i32" }
+        }
+      ]
+    }
+  ]
+}

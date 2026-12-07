@@ -7,8 +7,8 @@ A file for [guiding AI coding agents](https://agents.md/).
 A Cargo workspace (edition 2024, MSRV 1.99) with three crates:
 
 - `edge-client` (`crates/edge-client/`): edge agent that polls Modbus (TCP/RTU)
-  registers from PLCs and reads serial-ASCII weighers, then publishes each
-  mapped parameter to MQTT. Cross-compiles for ARM/embedded Linux gateways and
+  registers from PLCs, reads serial-ASCII weighers and polls Keyence VS
+  cameras over EtherNet/IP, then publishes to MQTT. Cross-compiles for ARM/embedded Linux gateways and
   x86_64/Windows hosts.
 - `edge-shared` (`crates/shared/`): mapping and Modbus domain types used by both
   binaries. `edge-client` re-exports it as `edge_client::shared`.
@@ -31,6 +31,11 @@ A Cargo workspace (edition 2024, MSRV 1.99) with three crates:
 - `src/readback.rs` - Reads `set`/`control` write addresses back and publishes
   them to `state/` topics.
 - `src/weigher.rs` - Weigher serial ASCII reading and parsing.
+- `src/eip.rs` - Minimal EtherNet/IP explicit messaging client
+  (RegisterSession, unconnected Get/Set_Attribute_Single, ListIdentity).
+- `src/camera.rs` - Keyence VS camera polling: decodes the input assembly and
+  publishes one JSON object per inspection; also the `camera` subcommand
+  (read once, `--scan`, `--watch`, `--send`).
 - `src/scale.rs` - `scale` subcommand that prints raw scale serial output.
 
 ### Source Layout (`crates/shared/`)
@@ -58,6 +63,7 @@ A Cargo workspace (edition 2024, MSRV 1.99) with three crates:
   are treated as errors, matching CI.
 - `cargo run -p edge-client` - Run the agent locally.
 - `cargo run -p edge-client -- scale --help` - Serial scale diagnostic subcommand.
+- `cargo run -p edge-client -- camera --help` - Camera (EtherNet/IP) diagnostic subcommand.
 - `cargo run -p iot-middleware` - Run the middleware locally (needs ScyllaDB).
 
 CI (`.github/workflows/ci.yml`) runs `fmt`, `clippy`, and `test` on every push

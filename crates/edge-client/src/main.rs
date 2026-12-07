@@ -19,6 +19,8 @@
 //!   means all control is denied (fail-safe). Details in the `control_gate` module.
 //! - Read weigher serial ASCII, parse via regex, publish each key to MQTT.
 //!   Optional: publish combined JSON to `raw_topic` if configured.
+//! - Poll Keyence VS cameras over EtherNet/IP and publish one JSON object per
+//!   inspection (when the camera's Total Count changes).
 //! - Run until `Ctrl+C`.
 //!
 //! End-to-end smoke test (requires an MQTT broker):
@@ -45,6 +47,7 @@ use tokio::signal;
 use tokio::sync::mpsc;
 use tracing::info;
 
+use edge_client::camera::{self, CameraArgs};
 use edge_client::control_gate::ControlGate;
 use edge_client::control_subscriber::{self, ControlSubscriberConfig};
 use edge_client::modbus_client;
@@ -64,6 +67,10 @@ struct Cli {
 enum Command {
     /// Diagnose scale serial output (baud rate + encoding) before writing a parser.
     Scale(ScaleArgs),
+    /// Diagnose a camera: read it once and print the payload the agent would
+    /// publish, find devices (--scan), follow the header (--watch) or pulse a
+    /// command bit (--send).
+    Camera(CameraArgs),
 }
 
 #[tokio::main]
@@ -71,9 +78,13 @@ async fn main() -> Result<()> {
     // Parse the CLI first. If there's a subcommand, handle it and exit without
     // touching agent setup (dotenv / tracing / Settings).
     let cli = Cli::parse();
-    if let Some(Command::Scale(args)) = cli.command {
-        scale::run(args).await;
-        return Ok(());
+    match cli.command {
+        Some(Command::Scale(args)) => {
+            scale::run(args).await;
+            return Ok(());
+        }
+        Some(Command::Camera(args)) => return camera::diagnose(args).await,
+        None => {}
     }
 
     // Load `.env` BEFORE tracing init so `RUST_LOG` in the file is read by
@@ -92,6 +103,8 @@ async fn main() -> Result<()> {
         .init();
 
     let settings = Settings::from_env().context("load edge-client settings")?;
+    let cameras =
+        camera::build(&settings.base_topic, &settings.mapping.devices).context("camera config")?;
 
     // Count total params across all devices
     let total_params = settings
@@ -107,6 +120,7 @@ async fn main() -> Result<()> {
         broker = %settings.broker_uri(),
         modbus_active = settings.modbus.is_some(),
         weighers = settings.mapping.devices.iter().filter(|d| d.device_type == edge_client::shared::DeviceType::Weigher).count(),
+        cameras = cameras.len(),
         mapping_params = total_params,
         "edge-client configured"
     );
@@ -128,6 +142,7 @@ async fn main() -> Result<()> {
                 ..
             } => format!("rtu://{path}@{baud} unit={unit_id}"),
             DeviceConnection::SerialAscii { path, baud, .. } => format!("serial://{path}@{baud}"),
+            DeviceConnection::EthernetIp { host, port } => format!("eip://{host}:{port}"),
         };
         info!(
             device_id = %d.device_id,
@@ -218,6 +233,7 @@ async fn main() -> Result<()> {
         let plc_status_client = client.clone();
         let control_client = client.clone();
         let weigher_client = client.clone();
+        let camera_client = client.clone();
 
         let (inbox_tx, inbox_rx) = mpsc::channel(64);
         let (connack_tx, connack_rx) = mpsc::channel(1);
@@ -287,15 +303,18 @@ async fn main() -> Result<()> {
             _ = weigher::run(weigher_client, base_topic_str, weigher_entries, qos, weigher_cmd_rx) => {
                 info!("weigher publisher exited (unexpected)");
             }
+            _ = camera::run(camera_client, cameras, qos) => {
+                info!("camera publisher exited (unexpected)");
+            }
             result = signal::ctrl_c() => {
                 result.context("install ctrl-c handler")?;
                 info!("ctrl-c received, shutting down.");
             }
         }
     } else {
-        // Weigher-only mode: no Modbus at all.
-        // Only the heartbeat + resource + weigher tasks run.
-        info!("no PLC in mapping — weigher-only mode");
+        // No Modbus at all (weigher and/or camera only).
+        // Only the heartbeat + resource + weigher + camera tasks run.
+        info!("no PLC in mapping, running without Modbus");
 
         let (client, eventloop) = mqtt::build_client(&settings).context("build MQTT client")?;
         let heartbeat_topics = mqtt::heartbeat_topics(&settings);
@@ -305,6 +324,7 @@ async fn main() -> Result<()> {
         let heartbeat_client = client.clone();
         let resource_client = client.clone();
         let weigher_client = client.clone();
+        let camera_client = client.clone();
 
         let weigher_entries = settings.mapping.devices.clone();
         let base_topic_str = settings.base_topic.clone();
@@ -325,6 +345,9 @@ async fn main() -> Result<()> {
             }
             _ = weigher::run(weigher_client, base_topic_str, weigher_entries, qos, weigher_cmd_rx) => {
                 info!("weigher publisher exited (unexpected)");
+            }
+            _ = camera::run(camera_client, cameras, qos) => {
+                info!("camera publisher exited (unexpected)");
             }
             result = signal::ctrl_c() => {
                 result.context("install ctrl-c handler")?;

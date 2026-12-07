@@ -103,6 +103,11 @@ pub struct Param {
     /// device can switch formats without a mapping change. edge-client ignores it.
     #[serde(default)]
     pub json_field: Option<String>,
+    /// Only for `monitoring[]` of a `device_type: "camera"`: where the value sits
+    /// in the camera's input assembly. edge-client publishes it to the param's
+    /// topic once per inspection.
+    #[serde(default)]
+    pub camera: Option<CameraBinding>,
 }
 
 /// Topic where edge-client publishes the readback value of a `set[]` /
@@ -1087,6 +1092,9 @@ pub struct DeviceEntry {
     /// edge-client writes `serial_cmd` to the scale's serial port.
     #[serde(default)]
     pub commands: Vec<WeigherCommand>,
+    /// Camera config. Required for `device_type: "camera"`, ignored otherwise.
+    #[serde(default)]
+    pub camera: Option<CameraConfig>,
 }
 
 /// Device kind.
@@ -1100,10 +1108,26 @@ pub enum DeviceType {
     /// Serial-ASCII weigher scale (GSC, Fujitsu, Mettler, etc.).
     /// Connected via `DeviceConnection::SerialAscii`; does not use Modbus.
     Weigher,
+    /// Keyence VS series vision camera, read over EtherNet/IP explicit
+    /// messaging (`DeviceConnection::EthernetIp`). Does not use Modbus.
+    Camera,
+}
+
+impl DeviceType {
+    /// True for the device types that are polled and written over Modbus.
+    pub fn uses_modbus(self) -> bool {
+        matches!(self, Self::Master | Self::Slave)
+    }
 }
 
 fn default_modbus_port() -> u16 {
     502
+}
+fn default_eip_port() -> u16 {
+    44818
+}
+fn default_camera_poll_interval_ms() -> u64 {
+    100
 }
 fn default_baud() -> u32 {
     9600
@@ -1224,6 +1248,85 @@ pub struct WeigherCommand {
     pub serial_cmd: String,
 }
 
+/// Camera config for `device_type: "camera"`.
+///
+/// edge-client reads the input assembly (class 0x04, attribute 3) of
+/// `instance` every `poll_interval_ms`. Each time the camera's Total Count
+/// changes it publishes:
+/// - every `monitoring[]` entry of the device (each with a [`CameraBinding`])
+///   as a plain value on its own topic, like Modbus telemetry;
+/// - if `topic` is set, one JSON object to `{base_topic}/{location}/{name}/{topic}`
+///   with the fixed VS header (status bits, error codes, program, Total Count)
+///   and the values in `fields`.
+///
+/// ```json
+/// {
+///   "instance": 100,
+///   "poll_interval_ms": 100,
+///   "topic": "result",
+///   "fields": [
+///     { "key": "tool0_output", "offset": 56, "type": "i32" }
+///   ]
+/// }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraConfig {
+    /// Input assembly instance. 100 on the Keyence VS series.
+    pub instance: u8,
+    #[serde(default = "default_camera_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    /// Topic suffix under `{base_topic}/{location}/{name}/` for the JSON
+    /// payload. Unset means no JSON payload.
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// Extra values in the JSON payload. Needs `topic`.
+    #[serde(default)]
+    pub fields: Vec<CameraField>,
+}
+
+/// Where a camera `monitoring[]` value sits in the input assembly: a 4-byte
+/// little-endian value (`format`, for `"type": "integer"`) or one bit (`bit`,
+/// for `"type": "boolean"`, or `"type": "integer"` to publish `1`/`0`) at byte
+/// `offset`. Exactly one of the two is set.
+///
+/// ```json
+/// { "offset": 24, "format": "u32" }
+/// { "offset": 2, "bit": 1 }
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraBinding {
+    /// Byte offset from the start of the assembly.
+    pub offset: u16,
+    #[serde(default)]
+    pub format: Option<CameraFieldType>,
+    /// Bit number in the byte, 0 to 7.
+    #[serde(default)]
+    pub bit: Option<u8>,
+}
+
+/// A value read from the camera's input assembly and added to the payload
+/// under `key`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraField {
+    pub key: String,
+    /// Byte offset from the start of the assembly. The byte address shown for
+    /// a Byte Data Output in VS Creator is this offset.
+    pub offset: u16,
+    #[serde(rename = "type")]
+    pub kind: CameraFieldType,
+}
+
+/// Encoding of a [`CameraField`]: 4 bytes, little endian.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CameraFieldType {
+    I32,
+    U32,
+}
+
 /// Per-device connection. The `"type"` tag matches `connection.type` in JSON.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1261,16 +1364,26 @@ pub enum DeviceConnection {
         #[serde(default = "default_data_bits_u8")]
         data_bits: u8,
     },
+    /// EtherNet/IP explicit messaging over TCP, for cameras.
+    EthernetIp {
+        host: String,
+        #[serde(default = "default_eip_port")]
+        port: u16,
+    },
 }
 
 impl DeviceConnection {
     /// Get the unit_id from a Modbus connection.
-    /// Only valid for `Tcp` and `RtuSerial`; must not be called for `SerialAscii`.
+    /// Only valid for `Tcp` and `RtuSerial`; must not be called for `SerialAscii`
+    /// or `EthernetIp`.
     pub fn unit_id(&self) -> u8 {
         match self {
             Self::Tcp { unit_id, .. } | Self::RtuSerial { unit_id, .. } => *unit_id,
             Self::SerialAscii { .. } => {
                 panic!("unit_id() called on SerialAscii — a weigher has no Modbus unit_id")
+            }
+            Self::EthernetIp { .. } => {
+                panic!("unit_id() called on EthernetIp: a camera has no Modbus unit_id")
             }
         }
     }
@@ -1526,5 +1639,91 @@ mod device_mapping_tests {
         let dm: DeviceMapping = serde_json::from_str(json).unwrap();
         let parser = dm.devices[0].parser.as_ref().unwrap();
         assert!(parser.byte_map.is_empty());
+    }
+
+    fn camera_json(camera: &str) -> String {
+        format!(
+            r#"{{
+                "base_topic": "acme/site",
+                "devices": [{{
+                    "device_type": "camera",
+                    "device_id": "cam1",
+                    "location": "area2",
+                    "name": "vision_1",
+                    "connection": {{ "type": "ethernet_ip", "host": "192.168.10.50" }},
+                    "camera": {camera}
+                }}]
+            }}"#
+        )
+    }
+
+    #[test]
+    fn camera_device_deserializes_with_defaults() {
+        let json = camera_json(
+            r#"{ "instance": 100, "topic": "result",
+                 "fields": [{ "key": "tool0_output", "offset": 56, "type": "i32" }] }"#,
+        );
+        let dm: DeviceMapping = serde_json::from_str(&json).unwrap();
+        let cam = &dm.devices[0];
+        assert_eq!(cam.device_type, DeviceType::Camera);
+        assert!(!cam.device_type.uses_modbus());
+        match &cam.connection {
+            DeviceConnection::EthernetIp { host, port } => {
+                assert_eq!(host, "192.168.10.50");
+                assert_eq!(*port, 44818);
+            }
+            other => panic!("expected ethernet_ip, got {other:?}"),
+        }
+        let cfg = cam.camera.as_ref().expect("camera block");
+        assert_eq!(cfg.instance, 100);
+        assert_eq!(cfg.poll_interval_ms, 100);
+        assert_eq!(cfg.topic.as_deref(), Some("result"));
+        assert_eq!(cfg.fields[0].offset, 56);
+        assert_eq!(cfg.fields[0].kind, CameraFieldType::I32);
+    }
+
+    #[test]
+    fn camera_block_rejects_unknown_keys() {
+        // A typo such as "intervall_ms" must fail instead of silently using the default.
+        let json = camera_json(r#"{ "instance": 100, "topic": "result", "intervall_ms": 50 }"#);
+        assert!(serde_json::from_str::<DeviceMapping>(&json).is_err());
+    }
+
+    #[test]
+    fn camera_monitoring_binding_deserializes() {
+        let json = r#"{
+            "base_topic": "acme/site",
+            "devices": [{
+                "device_type": "camera",
+                "device_id": "cam1",
+                "location": "area2",
+                "name": "vision_1",
+                "connection": { "type": "ethernet_ip", "host": "192.168.10.50" },
+                "camera": { "instance": 100 },
+                "monitoring": [
+                    { "key": "total_count", "label": "Total Count", "topic": "total/count",
+                      "type": "integer", "camera": { "offset": 24, "format": "u32" } },
+                    { "key": "fail", "label": "Fail", "topic": "judge/fail",
+                      "type": "boolean", "camera": { "offset": 2, "bit": 1 } }
+                ]
+            }]
+        }"#;
+        let dm: DeviceMapping = serde_json::from_str(json).unwrap();
+        let cam = &dm.devices[0];
+        assert!(cam.camera.as_ref().unwrap().topic.is_none());
+        let word = cam.monitoring[0].camera.as_ref().unwrap();
+        assert_eq!(word.offset, 24);
+        assert_eq!(word.format, Some(CameraFieldType::U32));
+        assert_eq!(word.bit, None);
+        let bit = cam.monitoring[1].camera.as_ref().unwrap();
+        assert_eq!((bit.offset, bit.bit, bit.format), (2, Some(1), None));
+    }
+
+    #[test]
+    fn uses_modbus_only_for_master_and_slave() {
+        assert!(DeviceType::Master.uses_modbus());
+        assert!(DeviceType::Slave.uses_modbus());
+        assert!(!DeviceType::Weigher.uses_modbus());
+        assert!(!DeviceType::Camera.uses_modbus());
     }
 }
