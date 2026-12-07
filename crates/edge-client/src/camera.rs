@@ -16,7 +16,8 @@
 //! registered after a backoff. The last Total Count is kept across reconnects,
 //! so a reconnect alone does not publish the same result twice.
 //!
-//! The agent never writes the output assembly. The camera's "Result Handshake
+//! The polling loop never writes the output assembly. Only commands from MQTT
+//! (see [`command`]) and `camera --send` do. The camera's "Result Handshake
 //! Enable" must stay off, because no Result Ack is ever sent.
 //!
 //! Diagnostic subcommand, nothing is published:
@@ -44,6 +45,9 @@ use crate::shared::{
     CameraField, CameraFieldType, DataType, DeviceConnection, DeviceEntry, DeviceType,
 };
 
+mod command;
+pub use command::{CommandInbox, CommandTask, CommandTopic, command_channel};
+
 const ASSEMBLY_CLASS: u8 = 0x04;
 const ASSEMBLY_DATA_ATTRIBUTE: u8 = 0x03;
 
@@ -68,6 +72,12 @@ pub struct CameraDevice {
     pub fields: Vec<CameraField>,
     /// `monitoring[]` values, each published on its own topic.
     pub values: Vec<TopicValue>,
+    /// Commands accepted from MQTT.
+    pub commands: Vec<CommandTopic>,
+    /// Full MQTT topic for the outcome of each command.
+    pub result_topic: String,
+    /// Control gate field, `{base_topic}/{location}/{name}`.
+    pub gate_field: String,
 }
 
 /// One `monitoring[]` value of a camera.
@@ -244,13 +254,39 @@ fn count_change(last: Option<u32>, now: u32) -> CountChange {
 /// without an `ethernet_ip` connection or `camera` block, with nothing to
 /// publish, with field keys that are duplicated or clash with a header key, or
 /// with a `monitoring[]` entry whose `camera` binding is missing or does not
-/// match its type.
+/// match its type. `control[]` and `set[]` entries need a matching
+/// `camera_command`, and a camera that has them needs its own location/name.
 pub fn build(base_topic: &str, devices: &[DeviceEntry]) -> Result<Vec<CameraDevice>> {
     devices
         .iter()
         .filter(|d| d.device_type == DeviceType::Camera)
-        .map(|d| from_entry(base_topic, d).with_context(|| format!("camera '{}'", d.device_id)))
+        .map(|d| {
+            from_entry(base_topic, d)
+                .and_then(|cam| check_own_machine(cam, d, devices))
+                .with_context(|| format!("camera '{}'", d.device_id))
+        })
         .collect()
+}
+
+/// Another device with the same location/name also subscribes to its
+/// `control/#` and `set/#`. With overlapping subscriptions a broker may deliver
+/// a message twice, which would trigger the camera twice.
+fn check_own_machine(
+    cam: CameraDevice,
+    d: &DeviceEntry,
+    devices: &[DeviceEntry],
+) -> Result<CameraDevice> {
+    let same_machine = devices
+        .iter()
+        .filter(|o| o.location == d.location && o.name == d.name)
+        .count();
+    ensure!(
+        cam.commands.is_empty() || same_machine == 1,
+        "a camera with control or set entries cannot share {}/{} with another device",
+        d.location,
+        d.name
+    );
+    Ok(cam)
 }
 
 fn from_entry(base_topic: &str, d: &DeviceEntry) -> Result<CameraDevice> {
@@ -312,6 +348,9 @@ fn from_entry(base_topic: &str, d: &DeviceEntry) -> Result<CameraDevice> {
                 })
             })
             .collect::<Result<_>>()?,
+        commands: command::command_topics(base_topic, d)?,
+        result_topic: command::result_topic(base_topic, d),
+        gate_field: format!("{base_topic}/{}/{}", d.location, d.name),
     })
 }
 
@@ -1453,7 +1492,7 @@ mod tests {
         assert!(header_line(&before).contains("total_count=8"));
     }
 
-    const FAST: PulseTiming = PulseTiming {
+    pub(super) const FAST: PulseTiming = PulseTiming {
         poll: Duration::from_millis(2),
         ack_timeout: Duration::from_millis(100),
         hold: Duration::from_millis(5),
@@ -1461,13 +1500,14 @@ mod tests {
     };
 
     /// Data of every Set_Attribute_Single the fake camera accepted.
-    type WriteLog = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+    pub(super) type WriteLog = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 
     /// A fake VS camera: assembly 100 is the fixture, assembly 101 starts as
     /// `output`. Writes to 101 are logged. With `acks`, Trigger and Program
     /// Load are acknowledged while their bit is set, but carried out only in
-    /// Run Mode, as seen on a VS-L160CX.
-    fn fake_camera(
+    /// Run Mode, as seen on a VS-L160CX. Go to Run and Go to Setting change
+    /// the mode.
+    pub(super) fn fake_camera(
         output: Option<Vec<u8>>,
         acks: bool,
         refuse_writes: bool,
@@ -1480,6 +1520,7 @@ mod tests {
             input[2] &= !0x10;
         }
         let mut output = output;
+        let mut run = run;
         let device = move |req: &[u8]| {
             let (service, instance, data) = (req[0], req[5], &req[8..]);
             match (service, instance) {
@@ -1492,6 +1533,10 @@ mod tests {
                 (0x10, 101) => {
                     log.lock().unwrap().push(data.to_vec());
                     if acks {
+                        if data[2] & 0x30 != 0 {
+                            run = data[2] & 0x10 != 0;
+                            input[2] = (input[2] & !0x10) | (data[2] & 0x10);
+                        }
                         input[1] = data[0] & 1;
                         input[3] = (input[3] & !0x10) | (data[3] & 0x10);
                         if run && data[0] & 1 != 0 {
@@ -1671,6 +1716,9 @@ mod tests {
             topic: Some("acme/site/area2/vision_1/result".into()),
             fields: fixture_fields(),
             values: vec![],
+            commands: vec![],
+            result_topic: "acme/site/area2/vision_1/command/result".into(),
+            gate_field: "acme/site/area2/vision_1".into(),
         };
         let (tx, rx) = flume::bounded(16);
         let client = AsyncClient::from_senders(tx);

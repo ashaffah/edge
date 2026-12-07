@@ -190,7 +190,7 @@ fn build_subscribe_patterns(base: &str, machine: &str, mapping: &DeviceMapping) 
             primary_plc_skipped = true;
             continue;
         }
-        // A camera takes no control/set commands.
+        // camera::CommandTask subscribes to the command topics of a camera.
         if device.device_type == DeviceType::Camera {
             continue;
         }

@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::camera::CommandInbox;
 use crate::settings::Settings;
 
 /// rumqttc queue capacity for publishes while the broker is disconnected.
@@ -190,11 +191,15 @@ pub fn build_client(settings: &Settings) -> Result<(AsyncClient, EventLoop)> {
 /// reconnect the server forgets subscriptions, so the subscriber must
 /// re-subscribe. `try_send` + drop if full: re-subscribe is idempotent, so
 /// coalescing is safe.
+///
+/// `camera`: gets every ConnAck and the messages on camera command topics,
+/// which then do not go to `inbox`.
 pub async fn drive_eventloop(
     mut eventloop: EventLoop,
     inbox: Option<mpsc::Sender<Publish>>,
     connack: Option<mpsc::Sender<()>>,
     weigher_cmd: Option<mpsc::Sender<(String, Vec<u8>)>>,
+    camera: CommandInbox,
 ) {
     info!(
         forward_publish = inbox.is_some(),
@@ -206,6 +211,10 @@ pub async fn drive_eventloop(
         match eventloop.poll().await {
             Ok(Event::Incoming(Packet::Publish(p))) => {
                 debug!(topic = %p.topic, len = p.payload.len(), "MQTT incoming publish");
+                if camera.accepts(&p.topic) {
+                    camera.forward(p);
+                    continue;
+                }
                 // Topic "/cmd/" = weigher serial command (tare, zero, etc.)
                 // Any other topic is control/set from MQTT and goes to the inbox
                 if p.topic.contains("/cmd/") {
@@ -220,6 +229,7 @@ pub async fn drive_eventloop(
             }
             Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                 info!(?ack, "MQTT connected (ConnAck received)");
+                camera.connected();
                 if let Some(tx) = connack.as_ref() {
                     // try_send: if it's full, the subscriber hasn't processed
                     // the previous signal yet, so a new one adds no information

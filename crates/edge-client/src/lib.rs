@@ -43,7 +43,8 @@
 //!   `raw_topic`.
 //! - [`camera`]: Polls a Keyence VS camera's input assembly over EtherNet/IP
 //!   (via [`eip`]) and publishes one JSON object per inspection, when the
-//!   camera's Total Count changes.
+//!   camera's Total Count changes. Also runs the camera commands received
+//!   from MQTT.
 //!
 //! # Channel wiring
 //!
