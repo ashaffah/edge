@@ -6,6 +6,8 @@
     "  e.g. acme/site/area2/vision_1/total/count = \"8\", and one JSON object to acme/site/area2/vision_1/result.",
     "monitoring[].camera: offset plus format (i32/u32, type integer) or bit (0-7, type boolean).",
     "camera.fields: extra values in the JSON payload. offset = the byte address shown in VS Creator.",
+    "control/set with camera_command: commands from MQTT, outcome on acme/site/area2/vision_1/command/result.",
+    "  They need CACHE_URL and the control gate flags. Remove the entries if the camera takes no commands.",
     "Check the camera first with: edge-client camera --mapping example-mapping-camera.json"
   ],
   "base_topic": "acme/site",
@@ -57,6 +59,31 @@
           "topic": "tool0/output",
           "type": "integer",
           "camera": { "offset": 56, "format": "i32" }
+        }
+      ],
+      "control": [
+        {
+          "key": "control_trigger",
+          "label": "Trigger",
+          "topic": "control/trigger",
+          "type": "boolean",
+          "camera_command": "trigger"
+        },
+        {
+          "key": "control_run",
+          "label": "Run Mode",
+          "topic": "control/run",
+          "type": "boolean",
+          "camera_command": "run"
+        }
+      ],
+      "set": [
+        {
+          "key": "set_program",
+          "label": "Program Number",
+          "topic": "set/program",
+          "type": "integer",
+          "camera_command": "program"
         }
       ]
     }
