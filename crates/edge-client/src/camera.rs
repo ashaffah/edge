@@ -8,7 +8,9 @@
 //! - if `camera.topic` is set, one JSON object with the fixed VS header and the
 //!   mapping's `camera.fields` to `{base_topic}/{location}/{name}/{camera.topic}`.
 //!
-//! The first successful read after start always publishes.
+//! The first successful read after start always publishes. A Total Count that
+//! drops to 0 does not: the camera clears it when a program is loaded, and
+//! there is no inspection result until the next trigger.
 //!
 //! On a transport error the TCP connection is dropped and a new session is
 //! registered after a backoff. The last Total Count is kept across reconnects,
@@ -443,6 +445,11 @@ async fn publish_if_changed(
     let now = header.total_count;
     let change = count_change(*last_count, now);
     if change == CountChange::Unchanged {
+        return Ok(());
+    }
+    if change == CountChange::Reset && now == 0 {
+        info!(device_id = %cam.device_id, previous = ?last_count, program = header.program, "camera total count reset to 0, nothing published until the next inspection");
+        *last_count = Some(now);
         return Ok(());
     }
     for (topic, body) in messages(cam, &header, data)? {
@@ -1629,5 +1636,32 @@ mod tests {
             .await
             .unwrap();
         assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn count_reset_publishes_only_from_the_next_inspection() {
+        let entry = camera_entry_with(r#"{ "instance": 100 }"#, MONITORING);
+        let cam = build("acme/site", &[entry]).unwrap().remove(0);
+        let (tx, rx) = flume::bounded(16);
+        let client = AsyncClient::from_senders(tx);
+        let mut last = Some(5);
+
+        // (Total Count, messages expected for it)
+        for (count, expected) in [(0, 0), (0, 0), (1, cam.values.len())] {
+            let data = fixture_with_count(count);
+            publish_if_changed(&client, &cam, QoS::AtMostOnce, &data, &mut last)
+                .await
+                .unwrap();
+            assert_eq!(rx.drain().count(), expected, "count {count}");
+            assert_eq!(last, Some(count));
+        }
+
+        // An inspection already ran between the reset and this read.
+        last = Some(5);
+        let data = fixture_with_count(1);
+        publish_if_changed(&client, &cam, QoS::AtMostOnce, &data, &mut last)
+            .await
+            .unwrap();
+        assert_eq!(rx.drain().count(), cam.values.len());
     }
 }
