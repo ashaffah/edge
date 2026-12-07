@@ -611,6 +611,12 @@ impl CameraCommand {
             Self::ProgramLoad => h.program_load_complete,
         }
     }
+
+    /// Whether the camera only carries out the command in Run Mode. In Setup
+    /// Mode a VS-L160CX acknowledges these and then does nothing.
+    fn needs_run(self) -> bool {
+        matches!(self, Self::Trigger | Self::ProgramLoad)
+    }
 }
 
 /// Timing of a command pulse.
@@ -622,12 +628,15 @@ struct PulseTiming {
     ack_timeout: Duration,
     /// How long a command without an ack bit stays set.
     hold: Duration,
+    /// Longest wait for the result of the command after the bit is cleared.
+    effect_timeout: Duration,
 }
 
 const PULSE_TIMING: PulseTiming = PulseTiming {
     poll: Duration::from_millis(20),
     ack_timeout: Duration::from_secs(5),
     hold: Duration::from_millis(200),
+    effect_timeout: Duration::from_secs(2),
 };
 
 /// Read the input assembly once and print a hex dump and every message the
@@ -827,6 +836,7 @@ fn header_changes(old: &Header, new: &Header) -> Vec<String> {
 #[derive(Debug)]
 struct SendPlan {
     cmd: CameraCommand,
+    program: Option<u32>,
     set: Vec<u8>,
     clear: Vec<u8>,
     /// The output assembly could not be read: the frames start from zeros.
@@ -878,12 +888,33 @@ async fn plan_send(
     }
     Ok(SendPlan {
         cmd,
+        program,
         set,
         clear,
         base_read_error,
         already_set,
         before,
     })
+}
+
+impl SendPlan {
+    /// Whether `now` shows the result of the command. `None` when the header
+    /// has nothing to check beyond the ack.
+    fn took_effect(&self, now: &Header) -> Option<bool> {
+        match self.cmd {
+            CameraCommand::Trigger => Some(now.total_count != self.before.total_count),
+            CameraCommand::ProgramLoad => Some(Some(now.program) == self.program),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PulseReport {
+    ack: AckOutcome,
+    /// See [`SendPlan::took_effect`].
+    effect: Option<bool>,
+    after: Header,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -896,13 +927,14 @@ enum AckOutcome {
 
 /// Write the set frame, wait for the ack, then write the clear frame. The
 /// clear frame is written even when waiting fails, so the bit does not stay
-/// set. Returns the ack outcome and the header after clearing.
+/// set. Then wait for the result of the command, because an ack alone does not
+/// mean the camera carried it out.
 async fn pulse(
     session: &mut Session,
     input_instance: u8,
     plan: &SendPlan,
     timing: PulseTiming,
-) -> Result<(AckOutcome, Header)> {
+) -> Result<PulseReport> {
     session
         .set_attribute_single(
             ASSEMBLY_CLASS,
@@ -931,9 +963,16 @@ async fn pulse(
     cleared
         .with_context(stuck)?
         .map_err(|status| anyhow!("{}: {status}", stuck()))?;
-    let outcome = waited?;
-    let after = read_input_header(session, input_instance).await?;
-    Ok((outcome, after))
+    let ack = waited?;
+    let started = Instant::now();
+    loop {
+        let after = read_input_header(session, input_instance).await?;
+        let effect = plan.took_effect(&after);
+        if effect != Some(false) || started.elapsed() >= timing.effect_timeout {
+            return Ok(PulseReport { ack, effect, after });
+        }
+        tokio::time::sleep(timing.poll).await;
+    }
 }
 
 async fn wait_for_ack(
@@ -990,6 +1029,13 @@ async fn send(
     {
         println!("note: {ack} already holds before the command, so the ack shows nothing");
     }
+    if cmd.needs_run() && !plan.before.run {
+        println!(
+            "warning: the camera is not in Run Mode (run=false). It may acknowledge {} without \
+             doing it. Use --send go-run first.",
+            cmd.name()
+        );
+    }
 
     let (byte, bit) = cmd.bit();
     let mut action = format!("set byte {byte} bit {bit} ({})", cmd.name());
@@ -1009,8 +1055,8 @@ async fn send(
         return Ok(());
     }
 
-    let (outcome, after) = pulse(session, cam.instance, &plan, PULSE_TIMING).await?;
-    match outcome {
+    let report = pulse(session, cam.instance, &plan, PULSE_TIMING).await?;
+    match report.ack {
         AckOutcome::Seen(t) => println!(
             "{} after {} ms, bit cleared again",
             cmd.ack().unwrap_or_default(),
@@ -1023,7 +1069,19 @@ async fn send(
         ),
         AckOutcome::Held => println!("bit held and cleared again"),
     }
-    let changes = header_changes(&plan.before, &after);
+    if report.effect == Some(false) {
+        match program {
+            Some(program) => println!(
+                "NOT done: program is {}, not {program}",
+                report.after.program
+            ),
+            None => println!(
+                "NOT done: total_count is still {}, no inspection was counted",
+                report.after.total_count
+            ),
+        }
+    }
+    let changes = header_changes(&plan.before, &report.after);
     if changes.is_empty() {
         println!("header unchanged");
     } else {
@@ -1399,22 +1457,28 @@ mod tests {
         poll: Duration::from_millis(2),
         ack_timeout: Duration::from_millis(100),
         hold: Duration::from_millis(5),
+        effect_timeout: Duration::from_millis(50),
     };
 
     /// Data of every Set_Attribute_Single the fake camera accepted.
     type WriteLog = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 
     /// A fake VS camera: assembly 100 is the fixture, assembly 101 starts as
-    /// `output`. Writes to 101 are logged; while the Trigger bit is set and
-    /// `acks` is true, the camera shows Trigger Ack.
+    /// `output`. Writes to 101 are logged. With `acks`, Trigger and Program
+    /// Load are acknowledged while their bit is set, but carried out only in
+    /// Run Mode, as seen on a VS-L160CX.
     fn fake_camera(
         output: Option<Vec<u8>>,
         acks: bool,
         refuse_writes: bool,
+        run: bool,
     ) -> (impl FnMut(&[u8]) -> Reply + Send + 'static, WriteLog) {
         let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = writes.clone();
         let mut input = fixture();
+        if !run {
+            input[2] &= !0x10;
+        }
         let mut output = output;
         let device = move |req: &[u8]| {
             let (service, instance, data) = (req[0], req[5], &req[8..]);
@@ -1429,6 +1493,14 @@ mod tests {
                     log.lock().unwrap().push(data.to_vec());
                     if acks {
                         input[1] = data[0] & 1;
+                        input[3] = (input[3] & !0x10) | (data[3] & 0x10);
+                        if run && data[0] & 1 != 0 {
+                            input[24] += 1;
+                        }
+                        if run && data[3] & 0x10 != 0 {
+                            input[20..24].copy_from_slice(&data[8..12]);
+                            input[24..28].fill(0);
+                        }
                     }
                     output = Some(data.to_vec());
                     Reply::Data(vec![])
@@ -1451,7 +1523,7 @@ mod tests {
         // Trigger Disable (byte 1 bit 0) is set and must be kept.
         let mut output = vec![0u8; 32];
         output[1] = 0x01;
-        let (device, writes) = fake_camera(Some(output.clone()), true, false);
+        let (device, writes) = fake_camera(Some(output.clone()), true, false, true);
         let mut s = session_for(device).await;
 
         let plan = plan_send(&mut s, 100, CameraCommand::Trigger, None)
@@ -1459,9 +1531,11 @@ mod tests {
             .unwrap();
         assert!(plan.base_read_error.is_none());
         assert!(!plan.already_set);
-        let (outcome, after) = pulse(&mut s, 100, &plan, FAST).await.unwrap();
-        assert!(matches!(outcome, AckOutcome::Seen(_)));
-        assert!(!after.trigger_ack);
+        let report = pulse(&mut s, 100, &plan, FAST).await.unwrap();
+        assert!(matches!(report.ack, AckOutcome::Seen(_)));
+        assert_eq!(report.effect, Some(true));
+        assert_eq!(report.after.total_count, 9);
+        assert!(!report.after.trigger_ack);
 
         let writes = writes.lock().unwrap();
         let mut set = output.clone();
@@ -1471,21 +1545,39 @@ mod tests {
 
     #[tokio::test]
     async fn pulse_clears_the_bit_when_no_ack_comes() {
-        let (device, writes) = fake_camera(Some(vec![0; 32]), false, false);
+        let (device, writes) = fake_camera(Some(vec![0; 32]), false, false, true);
         let mut s = session_for(device).await;
         let plan = plan_send(&mut s, 100, CameraCommand::Trigger, None)
             .await
             .unwrap();
-        let (outcome, _) = pulse(&mut s, 100, &plan, FAST).await.unwrap();
-        assert_eq!(outcome, AckOutcome::TimedOut);
+        let report = pulse(&mut s, 100, &plan, FAST).await.unwrap();
+        assert_eq!(report.ack, AckOutcome::TimedOut);
         let writes = writes.lock().unwrap();
         assert_eq!(writes.len(), 2);
         assert_eq!(writes[1], vec![0; 32]);
     }
 
     #[tokio::test]
+    async fn ack_without_effect_is_reported_in_setup_mode() {
+        for (cmd, program) in [
+            (CameraCommand::Trigger, None),
+            (CameraCommand::ProgramLoad, Some(1)),
+        ] {
+            for run in [false, true] {
+                let (device, _) = fake_camera(Some(vec![0; 32]), true, false, run);
+                let mut s = session_for(device).await;
+                let plan = plan_send(&mut s, 100, cmd, program).await.unwrap();
+                assert_eq!(plan.before.run, run);
+                let report = pulse(&mut s, 100, &plan, FAST).await.unwrap();
+                assert!(matches!(report.ack, AckOutcome::Seen(_)), "{cmd:?}");
+                assert_eq!(report.effect, Some(run), "{cmd:?} run={run}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn refused_write_writes_nothing_else() {
-        let (device, writes) = fake_camera(Some(vec![0; 32]), true, true);
+        let (device, writes) = fake_camera(Some(vec![0; 32]), true, true, true);
         let mut s = session_for(device).await;
         let plan = plan_send(&mut s, 100, CameraCommand::Trigger, None)
             .await
@@ -1499,7 +1591,7 @@ mod tests {
     async fn program_load_frame_and_unreadable_output_assembly() {
         // Assembly 101 cannot be read: the frames start from zeros of the
         // input assembly size.
-        let (device, _) = fake_camera(None, false, false);
+        let (device, _) = fake_camera(None, false, false, true);
         let mut s = session_for(device).await;
         let plan = plan_send(&mut s, 100, CameraCommand::ProgramLoad, Some(3))
             .await
@@ -1515,7 +1607,7 @@ mod tests {
     async fn plan_clears_a_bit_that_was_already_set() {
         let mut output = vec![0u8; 32];
         output[2] = 0x40; // Error0 Clear left set
-        let (device, _) = fake_camera(Some(output), false, false);
+        let (device, _) = fake_camera(Some(output), false, false, true);
         let mut s = session_for(device).await;
         let plan = plan_send(&mut s, 100, CameraCommand::Error0Clear, None)
             .await
@@ -1527,13 +1619,14 @@ mod tests {
 
     #[tokio::test]
     async fn reset_is_held_without_ack() {
-        let (device, writes) = fake_camera(Some(vec![0; 32]), false, false);
+        let (device, writes) = fake_camera(Some(vec![0; 32]), false, false, true);
         let mut s = session_for(device).await;
         let plan = plan_send(&mut s, 100, CameraCommand::Reset, None)
             .await
             .unwrap();
-        let (outcome, _) = pulse(&mut s, 100, &plan, FAST).await.unwrap();
-        assert_eq!(outcome, AckOutcome::Held);
+        let report = pulse(&mut s, 100, &plan, FAST).await.unwrap();
+        assert_eq!(report.ack, AckOutcome::Held);
+        assert_eq!(report.effect, None);
         assert_eq!(writes.lock().unwrap()[0][1], 0x04);
     }
 
