@@ -561,8 +561,9 @@ pesan hanya di-publish kalau Total Count berubah, jadi ada satu set pesan per
 inspeksi. Semua nilai di-decode dulu sebelum dikirim: kalau ada offset yang
 melewati ujung assembly, tidak ada pesan dari inspeksi itu yang di-publish.
 Pembacaan pertama setelah agent start selalu di-publish. Kalau Total Count naik lebih dari satu di antara dua poll,
-warning mencatat berapa hasil yang terlewat. Kalau turun (counter di-reset),
-hasilnya tetap di-publish dan reset-nya dicatat di log. Setelah koneksi TCP
+warning mencatat berapa hasil yang terlewat. Kalau turun ke 0, yang terjadi saat
+kamera ganti program, reset-nya dicatat di log dan tidak ada yang di-publish
+sampai inspeksi berikutnya. Setelah koneksi TCP
 putus, agent connect ulang dan register session baru; Total Count terakhir tetap
 disimpan, jadi reconnect tidak mem-publish hasil yang sama dua kali.
 
@@ -772,12 +773,20 @@ detik):
 | `program-load` | byte 3 bit 4      | `program_load_complete=true` |
 
 `program-load` juga menulis `--program` ke byte 8..11. Kalau output assembly
-tidak bisa dibaca, frame dimulai dari nol sebesar ukuran input assembly. Posisi
-bit diambil dari EDS VS series. Apakah kamera menerima tulis explicit ke
-assembly 101 belum dites di kamera asli, baru di device simulasi; device yang
-hanya menerima output dari koneksi I/O akan menolak tulis itu dan tidak ada yang
-berubah. `--send` berpengaruh ke kamera yang sedang jalan (trigger menjalankan
-inspeksi, `go-setting` menghentikan inspeksi), jadi minta konfirmasi kecuali
+tidak bisa dibaca, frame dimulai dari nol sebesar ukuran input assembly. Kalau
+kamera menolak tulisan itu, CIP status-nya dicetak dan tidak ada yang berubah.
+
+Ack tidak berarti command dijalankan. Di Setup Mode (`run=false`), VS-L160CX
+membalas ack untuk `trigger` dan `program-load` tapi tidak menghitung inspeksi
+atau mengganti program. `--send` memberi peringatan soal ini, dan setelah pulse
+menunggu sampai 2 detik supaya `total_count` berubah atau `program` sesuai, lalu
+mencetak `NOT done` kalau tidak. Kirim `go-run` dulu.
+
+Posisi bit diambil dari EDS VS series. Di VS-L160CX, `trigger`, `go-run` dan
+`program-load` sudah terbukti jalan; `reset` diterima tanpa perubahan header yang
+terlihat; `error0-clear`, `error1-clear` dan `go-setting` belum dicoba. `--send`
+berpengaruh ke kamera yang sedang jalan (trigger menjalankan inspeksi,
+`program-load` juga mengosongkan Total Count), jadi minta konfirmasi kecuali
 diberi `--yes`.
 
 ## Cross-compilation

@@ -559,8 +559,9 @@ messages are published only when Total Count changes, so there is one set of
 messages per inspection. The values are decoded before anything is sent: if one
 offset is past the end of the assembly, nothing of that inspection is published.
 The first read after the agent starts always publishes. If Total Count went up by more than one between
-two polls, a warning logs how many results were missed. If it went down (counter
-reset), the result is published and the reset is logged. After a lost TCP
+two polls, a warning logs how many results were missed. If it dropped to 0, which
+the camera does when a program is loaded, the reset is logged and nothing is
+published until the next inspection. After a lost TCP
 connection the agent reconnects and registers a new session; the last Total
 Count is kept, so the reconnect does not publish the same result again.
 
@@ -771,13 +772,21 @@ acknowledge comes within 5 seconds):
 | `program-load` | byte 3 bit 4      | `program_load_complete=true` |
 
 `program-load` also writes `--program` to bytes 8..11. If the output assembly
-cannot be read, the frames start from zeros of the input assembly size. Bit
-positions are from the VS series EDS. Whether a camera accepts explicit writes
-to assembly 101 has not been tested on a real camera, only against a simulated
-device; a device that only takes its outputs from an I/O connection refuses the
-write and nothing changes. `--send` acts on the running camera (a trigger runs
-an inspection, `go-setting` stops inspecting), so it asks for confirmation
-unless `--yes` is given.
+cannot be read, the frames start from zeros of the input assembly size. If the
+camera refuses the write, the CIP status is printed and nothing changes.
+
+An acknowledge does not mean the command was carried out. In Setup Mode
+(`run=false`) a VS-L160CX acknowledges `trigger` and `program-load` but does not
+count an inspection or change the program. `--send` warns about this, and after
+the pulse it waits up to 2 seconds for `total_count` to change or `program` to
+match, and prints `NOT done` if it does not. Send `go-run` first.
+
+Bit positions are from the VS series EDS. On a VS-L160CX, `trigger`, `go-run` and
+`program-load` were confirmed to work; `reset` was accepted without a visible
+header change; `error0-clear`, `error1-clear` and `go-setting` have not been
+tried. `--send` acts on the running camera (a trigger runs an inspection,
+`program-load` also clears Total Count), so it asks for confirmation unless
+`--yes` is given.
 
 ## Cross-compilation
 
