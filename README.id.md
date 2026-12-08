@@ -646,9 +646,8 @@ kalau kamera tidak sempat dibaca. Nilai `monitoring[]` tetap hanya di-publish pe
 inspeksi, jadi setelah `run` atau `program` kondisi baru muncul lebih dulu di hasil ini.
 
 Waktu kirim MQTT tidak tetap, jadi jangan pakai `control/trigger` untuk mengatur
-waktu inspeksi produk yang bergerak. Command dari MQTT baru dites dengan kamera
-simulasi; bit trigger, run dan program load yang sama sudah terbukti di VS-L160CX
-lewat `camera --send`. Pindah ke Setup Mode (`run` = `0`) belum dicoba di kamera.
+waktu inspeksi produk yang bergerak. `trigger`, `run` dan `program` dari MQTT sudah
+dites di VS-L160CX.
 
 ### Aturan bridge
 
@@ -839,9 +838,9 @@ bit command di tabel yang tertinggal. Karena itu device lain (PLC, misalnya) tid
 boleh menulis bit-bit ini, dan `--send` jangan dijalankan bersamaan dengan command
 dari MQTT. Ini baru dites dengan kamera simulasi.
 
-Posisi bit diambil dari EDS VS series. Di VS-L160CX, `trigger`, `go-run` dan
-`program-load` sudah terbukti jalan; `reset` diterima tanpa perubahan header yang
-terlihat; `error0-clear`, `error1-clear` dan `go-setting` belum dicoba. `--send`
+Posisi bit diambil dari EDS VS series. Di VS-L160CX, `trigger`, `go-run`,
+`go-setting` dan `program-load` sudah terbukti jalan; `reset` diterima tanpa
+perubahan header yang terlihat; `error0-clear` dan `error1-clear` belum dicoba. `--send`
 berpengaruh ke kamera yang sedang jalan (trigger menjalankan inspeksi,
 `program-load` juga mengosongkan Total Count), jadi minta konfirmasi kecuali
 diberi `--yes`.

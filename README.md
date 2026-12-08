@@ -644,9 +644,7 @@ missing when the camera was not read. `monitoring[]` values are still published 
 per inspection, so after `run` or `program` the new state is in the result first.
 
 MQTT delivery time varies, so do not use `control/trigger` to time inspections of
-moving products. Commands from MQTT have been tested with a simulated camera only;
-the same trigger, run and program load bits were confirmed on a VS-L160CX with
-`camera --send`. Switching to Setup Mode (`run` = `0`) has not been tried on a camera.
+moving products. `trigger`, `run` and `program` from MQTT were tested on a VS-L160CX.
 
 ### Bridge rules
 
@@ -838,9 +836,9 @@ leftover command bits in the table first. For that reason no other device (a PLC
 for example) may write these bits, and `--send` should not run at the same time as
 a command from MQTT. This has been tested with a simulated camera only.
 
-Bit positions are from the VS series EDS. On a VS-L160CX, `trigger`, `go-run` and
-`program-load` were confirmed to work; `reset` was accepted without a visible
-header change; `error0-clear`, `error1-clear` and `go-setting` have not been
+Bit positions are from the VS series EDS. On a VS-L160CX, `trigger`, `go-run`,
+`go-setting` and `program-load` were confirmed to work; `reset` was accepted
+without a visible header change; `error0-clear` and `error1-clear` have not been
 tried. `--send` acts on the running camera (a trigger runs an inspection,
 `program-load` also clears Total Count), so it asks for confirmation unless
 `--yes` is given.
