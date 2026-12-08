@@ -809,7 +809,7 @@ sekali, lalu satu baris per perubahan (`trigger_ack=true (was false)`) dengan
 waktu sejak mulai.
 
 `--send` menulis output assembly 101 dengan Set_Attribute_Single. Isi yang
-sekarang dibaca dulu dan hanya bit command yang diubah, lalu menunggu ack di
+sekarang dibaca dulu dan hanya bit-bit command yang diubah, lalu menunggu ack di
 input assembly, lalu bit-nya di-clear lagi (juga kalau ack tidak datang dalam 5
 detik):
 
@@ -832,6 +832,12 @@ membalas ack untuk `trigger` dan `program-load` tapi tidak menghitung inspeksi
 atau mengganti program. `--send` memberi peringatan soal ini, dan setelah pulse
 menunggu sampai 2 detik supaya `total_count` berubah atau `program` sesuai, lalu
 mencetak `NOT done` kalau tidak. Kirim `go-run` dulu.
+
+Kalau command terputus (agent mati, koneksi putus), bit-nya bisa tetap menyala di
+kamera. Command berikutnya yang ditulis, dari `--send` atau MQTT, melepas dulu semua
+bit command di tabel yang tertinggal. Karena itu device lain (PLC, misalnya) tidak
+boleh menulis bit-bit ini, dan `--send` jangan dijalankan bersamaan dengan command
+dari MQTT. Ini baru dites dengan kamera simulasi.
 
 Posisi bit diambil dari EDS VS series. Di VS-L160CX, `trigger`, `go-run` dan
 `program-load` sudah terbukti jalan; `reset` diterima tanpa perubahan header yang

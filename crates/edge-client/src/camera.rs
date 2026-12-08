@@ -600,6 +600,16 @@ pub enum CameraCommand {
 }
 
 impl CameraCommand {
+    const ALL: [Self; 7] = [
+        Self::Trigger,
+        Self::Reset,
+        Self::Error0Clear,
+        Self::Error1Clear,
+        Self::GoRun,
+        Self::GoSetting,
+        Self::ProgramLoad,
+    ];
+
     fn name(self) -> &'static str {
         match self {
             Self::Trigger => "Trigger",
@@ -870,8 +880,8 @@ fn header_changes(old: &Header, new: &Header) -> Vec<String> {
         .collect()
 }
 
-/// What --send writes: the output assembly with the command bit set, and the
-/// same assembly with the bit cleared again.
+/// What a command writes: the output assembly with only its command bit set,
+/// and the same assembly with no command bit set.
 #[derive(Debug)]
 struct SendPlan {
     cmd: CameraCommand,
@@ -880,8 +890,9 @@ struct SendPlan {
     clear: Vec<u8>,
     /// The output assembly could not be read: the frames start from zeros.
     base_read_error: Option<eip::CipStatus>,
-    /// The command bit was already set in the output assembly.
-    already_set: bool,
+    /// Command bits that are still set, because an earlier command was cut off
+    /// before it cleared its bit.
+    leftover: Vec<CameraCommand>,
     before: Header,
 }
 
@@ -894,8 +905,9 @@ async fn plan_send(
 ) -> Result<SendPlan> {
     let input = read_input(session, input_instance).await?;
     let before = parse_header(&input)?;
-    // The frames start from the current output assembly so that other bits
-    // (Trigger Disable, Result Handshake Enable, ...) keep their value.
+    // The frames start from the current output assembly so that the bits that
+    // are settings (Trigger Disable, Result Handshake Enable, ...) keep their
+    // value.
     let (base, base_read_error) = match session
         .get_attribute_single(ASSEMBLY_CLASS, OUTPUT_INSTANCE, ASSEMBLY_DATA_ATTRIBUTE)
         .await?
@@ -905,7 +917,6 @@ async fn plan_send(
     };
 
     let (byte, bit) = cmd.bit();
-    let mask = 1u8 << bit;
     let needed = if cmd == CameraCommand::ProgramLoad {
         12
     } else {
@@ -917,11 +928,19 @@ async fn plan_send(
         base.len(),
         cmd.name()
     );
-    let already_set = base[byte] & mask != 0;
     let mut clear = base;
-    clear[byte] &= !mask;
+    let mut leftover = Vec::new();
+    for other in CameraCommand::ALL {
+        let (byte, bit) = other.bit();
+        if let Some(b) = clear.get_mut(byte)
+            && *b & (1 << bit) != 0
+        {
+            *b &= !(1 << bit);
+            leftover.push(other);
+        }
+    }
     let mut set = clear.clone();
-    set[byte] |= mask;
+    set[byte] |= 1 << bit;
     if let Some(program) = program {
         set[8..12].copy_from_slice(&program.to_le_bytes());
     }
@@ -931,12 +950,17 @@ async fn plan_send(
         set,
         clear,
         base_read_error,
-        already_set,
+        leftover,
         before,
     })
 }
 
 impl SendPlan {
+    fn leftover_names(&self) -> String {
+        let names: Vec<_> = self.leftover.iter().map(|c| c.name()).collect();
+        names.join(", ")
+    }
+
     /// Whether `now` shows the result of the command. `None` when the header
     /// has nothing to check beyond the ack.
     fn took_effect(&self, now: &Header) -> Option<bool> {
@@ -964,16 +988,21 @@ enum AckOutcome {
     Held,
 }
 
-/// Write the set frame, wait for the ack, then write the clear frame. The
-/// clear frame is written even when waiting fails, so the bit does not stay
-/// set. Then wait for the result of the command, because an ack alone does not
-/// mean the camera carried it out.
+/// Release leftover command bits, write the set frame, wait for the ack, then
+/// write the clear frame. The clear frame is written even when waiting fails,
+/// so the bit does not stay set. Then wait for the result of the command,
+/// because an ack alone does not mean the camera carried it out.
 async fn pulse(
     session: &mut Session,
     input_instance: u8,
     plan: &SendPlan,
     timing: PulseTiming,
 ) -> Result<PulseReport> {
+    if !plan.leftover.is_empty() {
+        release_leftover(session, input_instance, plan, timing)
+            .await
+            .with_context(|| format!("release leftover {}", plan.leftover_names()))?;
+    }
     session
         .set_attribute_single(
             ASSEMBLY_CLASS,
@@ -1014,6 +1043,40 @@ async fn pulse(
     }
 }
 
+/// The camera acts when a command bit goes from 0 to 1, so a bit that is still
+/// set has to go to 0 first. Its ack has to go off as well, or it would be taken
+/// for the ack of the new command.
+async fn release_leftover(
+    session: &mut Session,
+    input_instance: u8,
+    plan: &SendPlan,
+    timing: PulseTiming,
+) -> Result<()> {
+    session
+        .set_attribute_single(
+            ASSEMBLY_CLASS,
+            OUTPUT_INSTANCE,
+            ASSEMBLY_DATA_ATTRIBUTE,
+            &plan.clear,
+        )
+        .await?
+        .map_err(|status| anyhow!("camera refused the write, nothing changed: {status}"))?;
+    let started = Instant::now();
+    tokio::time::sleep(timing.hold).await;
+    loop {
+        let header = read_input_header(session, input_instance).await?;
+        if !header.trigger_ack && !header.program_load_complete {
+            return Ok(());
+        }
+        ensure!(
+            started.elapsed() < timing.ack_timeout,
+            "the camera still acknowledges the earlier command after {:?}",
+            timing.ack_timeout
+        );
+        tokio::time::sleep(timing.poll).await;
+    }
+}
+
 async fn wait_for_ack(
     session: &mut Session,
     input_instance: u8,
@@ -1047,7 +1110,7 @@ async fn send(
     let plan = plan_send(session, cam.instance, cmd, program).await?;
     match &plan.base_read_error {
         None => println!(
-            "output assembly {OUTPUT_INSTANCE}: {} bytes read, other bits are kept",
+            "output assembly {OUTPUT_INSTANCE}: {} bytes read, settings bits are kept",
             plan.set.len()
         ),
         Some(status) => println!(
@@ -1057,13 +1120,12 @@ async fn send(
         ),
     }
     println!("before: {}", header_line(&plan.before));
-    if plan.already_set {
+    if !plan.leftover.is_empty() {
         println!(
-            "note: {} is already set in the output assembly; it is cleared at the end",
-            cmd.name()
+            "note: {} still set by an earlier command, cleared before this one",
+            plan.leftover_names()
         );
-    }
-    if let Some(ack) = cmd.ack()
+    } else if let Some(ack) = cmd.ack()
         && cmd.acked(&plan.before)
     {
         println!("note: {ack} already holds before the command, so the ack shows nothing");
@@ -1506,7 +1568,7 @@ mod tests {
     /// `output`. Writes to 101 are logged. With `acks`, Trigger and Program
     /// Load are acknowledged while their bit is set, but carried out only in
     /// Run Mode, as seen on a VS-L160CX. Go to Run and Go to Setting change
-    /// the mode.
+    /// the mode. A command is carried out when its bit goes from 0 to 1.
     pub(super) fn fake_camera(
         output: Option<Vec<u8>>,
         acks: bool,
@@ -1518,6 +1580,10 @@ mod tests {
         let mut input = fixture();
         if !run {
             input[2] &= !0x10;
+        }
+        if let Some(out) = output.as_ref().filter(|_| acks) {
+            input[1] = out[0] & 1;
+            input[3] = (input[3] & !0x10) | (out[3] & 0x10);
         }
         let mut output = output;
         let mut run = run;
@@ -1532,17 +1598,19 @@ mod tests {
                 (0x10, 101) if refuse_writes => Reply::Status(0x0E),
                 (0x10, 101) => {
                     log.lock().unwrap().push(data.to_vec());
+                    let was = output.take().unwrap_or_else(|| vec![0; data.len()]);
+                    let rises = |byte: usize, mask: u8| data[byte] & !was[byte] & mask != 0;
                     if acks {
-                        if data[2] & 0x30 != 0 {
+                        if rises(2, 0x30) {
                             run = data[2] & 0x10 != 0;
                             input[2] = (input[2] & !0x10) | (data[2] & 0x10);
                         }
                         input[1] = data[0] & 1;
                         input[3] = (input[3] & !0x10) | (data[3] & 0x10);
-                        if run && data[0] & 1 != 0 {
+                        if run && rises(0, 0x01) {
                             input[24] += 1;
                         }
-                        if run && data[3] & 0x10 != 0 {
+                        if run && rises(3, 0x10) {
                             input[20..24].copy_from_slice(&data[8..12]);
                             input[24..28].fill(0);
                         }
@@ -1575,7 +1643,7 @@ mod tests {
             .await
             .unwrap();
         assert!(plan.base_read_error.is_none());
-        assert!(!plan.already_set);
+        assert!(plan.leftover.is_empty());
         let report = pulse(&mut s, 100, &plan, FAST).await.unwrap();
         assert!(matches!(report.ack, AckOutcome::Seen(_)));
         assert_eq!(report.effect, Some(true));
@@ -1649,17 +1717,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_clears_a_bit_that_was_already_set() {
+    async fn bits_left_by_an_interrupted_command_are_released_first() {
+        // Trigger and Program Load are still set. Trigger Disable is a setting
+        // and must be kept.
+        let mut left = vec![0u8; 32];
+        left[0] = 0x01;
+        left[1] = 0x01;
+        left[3] = 0x10;
+        let mut released = vec![0u8; 32];
+        released[1] = 0x01;
+
+        for (cmd, program) in [
+            (CameraCommand::Trigger, None),
+            (CameraCommand::ProgramLoad, Some(3)),
+        ] {
+            let (device, writes) = fake_camera(Some(left.clone()), true, false, true);
+            let mut s = session_for(device).await;
+            let plan = plan_send(&mut s, 100, cmd, program).await.unwrap();
+            let report = pulse(&mut s, 100, &plan, FAST).await.unwrap();
+            assert!(matches!(report.ack, AckOutcome::Seen(_)), "{cmd:?}");
+            assert_eq!(report.effect, Some(true), "{cmd:?}");
+
+            let (byte, bit) = cmd.bit();
+            let mut set = released.clone();
+            set[byte] |= 1 << bit;
+            if let Some(program) = program {
+                set[8..12].copy_from_slice(&u32::to_le_bytes(program));
+            }
+            let writes = writes.lock().unwrap();
+            assert_eq!(
+                *writes,
+                [released.clone(), set, released.clone()],
+                "{cmd:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn release_fails_while_the_old_ack_stays_on() {
+        let mut input = fixture();
+        input[1] = 1; // Trigger Ack never goes off
         let mut output = vec![0u8; 32];
-        output[2] = 0x40; // Error0 Clear left set
-        let (device, _) = fake_camera(Some(output), false, false, true);
-        let mut s = session_for(device).await;
-        let plan = plan_send(&mut s, 100, CameraCommand::Error0Clear, None)
+        output[0] = 1;
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let count = writes.clone();
+        let mut s = session_for(move |req: &[u8]| match (req[0], req[5]) {
+            (0x0E, 100) => Reply::Data(input.clone()),
+            (0x0E, _) => Reply::Data(output.clone()),
+            _ => {
+                *count.lock().unwrap() += 1;
+                Reply::Data(vec![])
+            }
+        })
+        .await;
+        let plan = plan_send(&mut s, 100, CameraCommand::Trigger, None)
             .await
             .unwrap();
-        assert!(plan.already_set);
-        assert_eq!(plan.set[2], 0x40);
-        assert_eq!(plan.clear[2], 0x00);
+        assert_eq!(plan.leftover, [CameraCommand::Trigger]);
+        let err = pulse(&mut s, 100, &plan, FAST).await.unwrap_err();
+        assert!(format!("{err:#}").contains("still acknowledges"), "{err:#}");
+        // Only the release was written, not the new command.
+        assert_eq!(*writes.lock().unwrap(), 1);
     }
 
     #[tokio::test]

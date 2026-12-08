@@ -808,7 +808,7 @@ header once, then one line per change (`trigger_ack=true (was false)`), with the
 time since start.
 
 `--send` writes output assembly 101 with Set_Attribute_Single. It reads the
-current contents first and changes only the command bit, waits for the
+current contents first and changes only command bits, waits for the
 acknowledge in the input assembly, then clears the bit again (also when no
 acknowledge comes within 5 seconds):
 
@@ -831,6 +831,12 @@ An acknowledge does not mean the command was carried out. In Setup Mode
 count an inspection or change the program. `--send` warns about this, and after
 the pulse it waits up to 2 seconds for `total_count` to change or `program` to
 match, and prints `NOT done` if it does not. Send `go-run` first.
+
+If a command is cut off (agent stopped, connection lost), its bit can stay set in
+the camera. The next command that is written, from `--send` or MQTT, clears all
+leftover command bits in the table first. For that reason no other device (a PLC,
+for example) may write these bits, and `--send` should not run at the same time as
+a command from MQTT. This has been tested with a simulated camera only.
 
 Bit positions are from the VS series EDS. On a VS-L160CX, `trigger`, `go-run` and
 `program-load` were confirmed to work; `reset` was accepted without a visible
