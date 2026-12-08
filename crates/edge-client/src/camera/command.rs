@@ -201,6 +201,13 @@ async fn execute(
         });
     }
 
+    if !plan.leftover.is_empty() {
+        warn!(
+            device_id = %cam.device_id,
+            bits = %plan.leftover_names(),
+            "camera command bits still set by an earlier command, clearing them first"
+        );
+    }
     let report = pulse(&mut session, cam.instance, &plan, timing).await?;
     let problem = if report.ack == AckOutcome::TimedOut {
         Some(format!(
@@ -594,6 +601,20 @@ mod tests {
             .unwrap();
         assert_eq!(out.status, Status::Done);
         assert!(out.header.unwrap().run);
+    }
+
+    #[tokio::test]
+    async fn execute_works_after_an_interrupted_command() {
+        let mut output = vec![0; 32];
+        output[0] = 0x01; // Trigger left set
+        let (device, writes) = fake_camera(Some(output), true, false, true);
+        let addr = test_server::spawn_device(device).await;
+        let out = execute(&camera(addr.port()), CameraCommand::Trigger, None, FAST)
+            .await
+            .unwrap();
+        assert_eq!(out.status, Status::Done);
+        assert_eq!(out.header.unwrap().total_count, 9);
+        assert_eq!(writes.lock().unwrap().last().unwrap()[0], 0);
     }
 
     #[tokio::test]
